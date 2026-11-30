@@ -3,6 +3,7 @@ import { q } from '../db.ts';
 import { fail } from './http.ts';
 import { ollamaConfigured, ollamaJson } from './ollama.ts';
 import { FetchBlocked, decodeText, safeGet } from './safefetch.ts';
+import { getSettings } from './settings.ts';
 import { cleanTags, normalize } from './text.ts';
 
 /**
@@ -33,6 +34,18 @@ export type Candidate = {
   image_url: string | null;
   image_credit: string | null;
   source_url: string;
+  duplicate: { id: number; slug: string; name: string } | null;
+  /** Only when no position was found: nearby places that might be this one, never picked automatically. */
+  alternatives: Alternative[];
+};
+
+/** A place Photon found that might be the candidate: the member confirms it, or describes where it is. */
+export type Alternative = {
+  name: string;
+  address: string;
+  city: string;
+  lat: number;
+  lng: number;
   duplicate: { id: number; slug: string; name: string } | null;
 };
 
@@ -429,10 +442,35 @@ async function photon(path: string): Promise<PhotonFeature[]> {
   }
 }
 
+/** Ranks places near the map's default view first, so "Brasserie Dhab" finds the one in town. */
+function bias(): string {
+  const view = getSettings().map_default_view;
+  return view ? `&lat=${view.lat}&lon=${view.lng}&zoom=${Math.min(14, Math.max(10, Math.round(view.zoom)))}` : '';
+}
+
+function search(text: string, opts: { food: boolean; limit: number }): Promise<PhotonFeature[]> {
+  const tags = opts.food ? FOOD_TAGS.map((x) => `&osm_tag=${x}`).join('') : '';
+  return photon(`/api/?q=${encodeURIComponent(text)}&lang=fr&limit=${opts.limit}${tags}${bias()}`);
+}
+
 const featureAddress = (p: Record<string, string | undefined>) => ({
   address: [p.housenumber, p.street].filter(Boolean).join(' '),
   city: p.city ?? p.town ?? p.village ?? '',
 });
+
+/** Without a street or a city to anchor it, a name alone matches places anywhere: only trust a hit in the right city. */
+function inCity(hit: PhotonFeature, city: string) {
+  const found = featureAddress(hit.properties).city;
+  return !city || !found || normalize(found) === normalize(city) || normalize(found).includes(normalize(city));
+}
+
+function place(c: Candidate, hit: PhotonFeature) {
+  const found = featureAddress(hit.properties);
+  [c.lng, c.lat] = hit.geometry.coordinates;
+  c.location_source = 'geocode';
+  if (!c.address) c.address = found.address;
+  if (!c.city) c.city = found.city;
+}
 
 async function geocode(c: Candidate): Promise<void> {
   const where = [c.address, c.city].filter(Boolean).join(' ');
@@ -441,20 +479,59 @@ async function geocode(c: Candidate): Promise<void> {
     ...(c.address ? [{ q: where, food: false }] : []),
   ];
   for (const t of tries) {
-    const tags = t.food ? FOOD_TAGS.map((x) => `&osm_tag=${x}`).join('') : '';
-    const [hit] = await photon(`/api/?q=${encodeURIComponent(t.q)}&lang=fr&limit=1${tags}`);
-    if (!hit) continue;
-    // A food search returns the closest place to eat, not necessarily this one: its name must match.
-    if (t.food && !(hit.properties.name && similarNames(hit.properties.name, c.name))) continue;
-    // Without a street or a city to anchor it, a name alone matches places anywhere: only trust a hit in the right city.
-    const found = featureAddress(hit.properties);
-    if (c.city && found.city && normalize(found.city) !== normalize(c.city) && !normalize(found.city).includes(normalize(c.city))) continue;
-    [c.lng, c.lat] = hit.geometry.coordinates;
-    c.location_source = 'geocode';
-    if (!c.address) c.address = found.address;
-    if (!c.city) c.city = found.city;
-    return;
+    const hits = await search(t.q, { food: t.food, limit: 5 });
+    // A food search returns places to eat nearby, not necessarily this one: its name must match.
+    const hit = hits.find((h) => (!t.food || (h.properties.name && similarNames(h.properties.name, c.name))) && inCity(h, c.city));
+    if (hit) return place(c, hit);
   }
+}
+
+/** Places whose name looks like the candidate's (a typo, a missing word), for the member to pick from. */
+async function suggest(c: Candidate, text = [c.name, c.city].filter(Boolean).join(' ')): Promise<Alternative[]> {
+  const [food, any] = await Promise.all([search(text, { food: true, limit: 8 }), search(text, { food: false, limit: 8 })]);
+  const seen = new Set<string>();
+  const out: Alternative[] = [];
+  for (const hit of [...food, ...any]) {
+    const name = hit.properties.name;
+    if (!name || !closeNames(name, c.name) || !inCity(hit, c.city)) continue;
+    const [lng, lat] = hit.geometry.coordinates;
+    const id = `${normalize(name)}|${lat.toFixed(3)}|${lng.toFixed(3)}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const alt = { name: name.slice(0, 120), ...featureAddress(hit.properties), lat, lng, duplicate: null };
+    out.push({ ...alt, duplicate: findDuplicate({ ...c, ...alt, website: '' }) });
+    if (out.length === 3) break;
+  }
+  return out;
+}
+
+/**
+ * The member's answer to "where is it?" ("Lyon 3e", "rue Mercière", "près de Bellecour"):
+ * first the place by name around there, then the street itself when the answer is an address.
+ */
+export async function locate(name: string, hint: string, city = '') {
+  const c = blank(name);
+  c.city = city;
+  const text = `${name} ${hint}`;
+  for (const food of [true, false]) {
+    const hit = (await search(text, { food, limit: 5 })).find((h) => h.properties.name && similarNames(h.properties.name, name));
+    if (hit) {
+      place(c, hit);
+      break;
+    }
+  }
+  if (c.lat === null) {
+    // A street or a house number places it well enough; a whole city or district does not.
+    const [hit] = await search(hint, { food: false, limit: 1 });
+    if (hit && ['house', 'street'].includes(hit.properties.type ?? '')) {
+      Object.assign(c, featureAddress(hit.properties));
+      place(c, hit);
+    }
+  }
+  if (c.lat === null) c.alternatives = await suggest(c, text);
+  c.duplicate = c.lat === null ? null : findDuplicate(c);
+  const { lat, lng, address, city: foundCity, location_source, duplicate, alternatives } = c;
+  return { lat, lng, address, city: foundCity, location_source, duplicate, alternatives };
 }
 
 async function reverse(c: Candidate): Promise<void> {
@@ -467,6 +544,13 @@ async function reverse(c: Candidate): Promise<void> {
 
 const STOP = new Set(['le', 'la', 'les', 'l', 'de', 'du', 'des', 'd', 'chez', 'au', 'aux', 'et', 'the', 'restaurant', 'bar', 'cafe', 'bistrot', 'brasserie', 'paris']);
 const words = (s: string) => new Set(normalize(s).split(/[^a-z0-9]+/).filter((w) => w && !STOP.has(w)));
+
+/** Looser than similarNames: one shared word, or one starting like another ("dhab" / "dhaba"), is enough. */
+function closeNames(a: string, b: string) {
+  if (similarNames(a, b)) return true;
+  const wb = [...words(b)].filter((w) => w.length >= 4);
+  return [...words(a)].some((w) => w.length >= 4 && wb.some((x) => x.startsWith(w.slice(0, 4)) || w.startsWith(x.slice(0, 4))));
+}
 
 export function similarNames(a: string, b: string) {
   const wa = words(a);
@@ -537,6 +621,31 @@ function merge(page: Page, fact: Facts | undefined, model: ModelPlace | undefine
     image_credit: image ? page.siteName || hostLabel(page.url) : null,
     source_url: page.url.href,
     duplicate: null,
+    alternatives: [],
+  };
+}
+
+function blank(name: string): Candidate {
+  return {
+    name: name.slice(0, 120),
+    address: '',
+    city: '',
+    lat: null,
+    lng: null,
+    location_source: null,
+    category_id: null,
+    tags: [],
+    price_level: null,
+    phone: '',
+    website: '',
+    instagram: '',
+    hours: '',
+    description: '',
+    image_url: null,
+    image_credit: null,
+    source_url: '',
+    duplicate: null,
+    alternatives: [],
   };
 }
 
@@ -597,7 +706,8 @@ async function finish(page: Page, candidates: Candidate[], warnings: string[]): 
     if (!c.name) c.name = page.title.slice(0, 120) || 'Sans nom';
     if (c.lat === null) await geocode(c);
     else if (!c.address || !c.city) await reverse(c);
-    if (c.lat === null) warnings.push(`Position introuvable pour « ${c.name} » : elle sera créée en brouillon`);
+    // No position: ask the member rather than guess (alternatives to pick from, or POST /import/locate).
+    if (c.lat === null) c.alternatives = await suggest(c);
     c.duplicate = findDuplicate(c);
   }
   return { url: page.kind === 'text' ? '' : page.url.href, kind: page.kind, candidates, warnings };
@@ -626,14 +736,15 @@ export async function analyzeText(text: string): Promise<Analysis> {
 async function fromPhoton(text: string, page: Page, vocab: ReturnType<typeof vocabulary>): Promise<Candidate> {
   const c = merge(page, undefined, undefined, vocab);
   c.name = text.slice(0, 120);
-  const tags = FOOD_TAGS.map((x) => `&osm_tag=${x}`).join('');
-  const [food] = await photon(`/api/?q=${encodeURIComponent(text)}&lang=fr&limit=1${tags}`);
-  const [any] = food ? [food] : await photon(`/api/?q=${encodeURIComponent(text)}&lang=fr&limit=1`);
-  if (any) {
+  // Only a place whose name is in the text, or the street the text names: anything else is a guess, and the member is asked instead.
+  const food = (await search(text, { food: true, limit: 5 })).find((h) => h.properties.name && similarNames(h.properties.name, text));
+  const [street] = food ? [] : await search(text, { food: false, limit: 1 });
+  const hit = food ?? (street && ['house', 'street'].includes(street.properties.type ?? '') ? street : undefined);
+  if (hit) {
     if (food?.properties.name) c.name = food.properties.name.slice(0, 120);
-    [c.lng, c.lat] = any.geometry.coordinates;
+    [c.lng, c.lat] = hit.geometry.coordinates;
     c.location_source = 'geocode';
-    Object.assign(c, featureAddress(any.properties));
+    Object.assign(c, featureAddress(hit.properties));
   }
   return c;
 }

@@ -6,7 +6,7 @@ import { type AuthEnv, assertCanEdit, requireUser } from '../lib/auth.ts';
 import { listImages, now, uniqueSlug } from '../lib/content.ts';
 import { fail, idOrSlug, parseId } from '../lib/http.ts';
 import { imageUrls, processImage, removeImageFiles } from '../lib/images.ts';
-import { analyzeLink, analyzeText, fetchImage } from '../lib/placeimport.ts';
+import { analyzeLink, analyzeText, fetchImage, locate } from '../lib/placeimport.ts';
 import { assertSectionVisible, isLocked, isPrivate } from '../lib/settings.ts';
 import { cleanTags, iconName, normalize, parseJsonArray, searchClause } from '../lib/text.ts';
 
@@ -272,6 +272,24 @@ export const places = new Hono<AuthEnv>()
       requireUser(c);
       const { url, text, note } = c.req.valid('json');
       return c.json(url ? await analyzeLink(url, note) : await analyzeText(text!));
+    },
+  )
+
+  /** Answers "where is it?" for a candidate without a position: a place name plus the member's hint. Saves nothing. */
+  .post(
+    '/import/locate',
+    validate(
+      'json',
+      z.object({
+        name: z.string().trim().min(1, 'Nom manquant').max(120),
+        hint: z.string().trim().min(2, 'Précisez une ville, une rue ou un quartier').max(200),
+        city: z.string().trim().max(120).default(''),
+      }),
+    ),
+    async (c) => {
+      requireUser(c);
+      const { name, hint, city } = c.req.valid('json');
+      return c.json(await locate(name, hint, city));
     },
   )
 

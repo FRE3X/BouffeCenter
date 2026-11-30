@@ -13,7 +13,7 @@
     city: string;
     lat: number | null;
     lng: number | null;
-    location_source: 'link' | 'page' | 'geocode' | null;
+    location_source: 'link' | 'page' | 'geocode' | 'choice' | null;
     category_id: number | null;
     tags: string[];
     price_level: number | null;
@@ -26,14 +26,19 @@
     image_credit: string | null;
     source_url: string;
     duplicate: { id: number; slug: string; name: string } | null;
+    alternatives: Alternative[];
   };
+  type Alternative = { name: string; address: string; city: string; lat: number; lng: number; duplicate: Candidate['duplicate'] };
+  type Located = Pick<Candidate, 'lat' | 'lng' | 'address' | 'city' | 'location_source' | 'duplicate' | 'alternatives'>;
+  type Ask = { role: 'bot'; ask: number; name: string; city: string; state: 'open' | 'searching' | 'located' | 'draft'; reply: string; missed: string };
   type Analysis = { url: string; kind: string; candidates: Candidate[]; warnings: string[] };
   type Row = Candidate & { key: number; selected: boolean; tried: boolean; photo: boolean; open: boolean; sameAs: string | null };
   type Link = { url?: string; text?: string; state: 'waiting' | 'working' | 'done' | 'error'; found?: number; error?: string };
   type Message =
     | { role: 'user'; text: string }
     | { role: 'bot'; links: Link[]; note: string; warnings: string[] }
-    | { role: 'bot'; text: string; created?: { id: number; name: string; published: boolean }[] };
+    | { role: 'bot'; text: string; created?: { id: number; name: string; published: boolean }[] }
+    | Ask;
 
   let categories = $state<Category[]>([]);
   let draft = $state('');
@@ -100,8 +105,55 @@
     for (const c of list) {
       // The same place pasted twice (a Google Maps link and its Instagram post, say).
       const twin = rows.find((r) => normalize(r.name) === normalize(c.name) && (distanceM(r, c) < 250 || r.lat === null || c.lat === null));
-      rows.push({ ...c, key: nextKey++, selected: !c.duplicate && !twin, tried: false, photo: Boolean(c.image_url), open: false, sameAs: twin ? twin.name : null });
+      const key = nextKey++;
+      // Without a position, ask where it is rather than silently creating a draft.
+      rows.push({ ...c, key, selected: !c.duplicate && !twin && c.lat !== null, tried: false, photo: Boolean(c.image_url), open: false, sameAs: twin ? twin.name : null });
+      if (c.lat === null && !twin) messages.push({ role: 'bot', ask: key, name: c.name, city: c.city, state: 'open', reply: '', missed: '' });
     }
+  }
+
+  const rowOf = (m: Ask) => rows.find((r) => r.key === m.ask);
+
+  function settle(m: Ask, r: Row, where: Omit<Located, 'alternatives'>) {
+    Object.assign(r, where, { address: where.address || r.address, city: where.city || r.city, alternatives: [] });
+    r.selected = !r.duplicate && !r.sameAs;
+    m.state = 'located';
+    scrollDown();
+  }
+
+  function choose(m: Ask, alt: Alternative) {
+    const r = rowOf(m);
+    if (r) settle(m, r, { ...alt, location_source: 'choice' });
+  }
+
+  async function answer(m: Ask) {
+    const r = rowOf(m);
+    const hint = m.reply.trim();
+    if (!r || hint.length < 2 || m.state === 'searching') return;
+    m.state = 'searching';
+    m.missed = '';
+    try {
+      const res = await api.post<Located>('/places/import/locate', { name: r.name, hint, city: '' });
+      if (res.lat !== null) return settle(m, r, res);
+      r.alternatives = res.alternatives;
+      m.missed = hint;
+      m.state = 'open';
+    } catch (e) {
+      m.state = 'open';
+      notify((e as Error).message, 'error');
+    }
+  }
+
+  function keepDraft(m: Ask) {
+    const r = rowOf(m);
+    if (r) r.selected = true;
+    m.state = 'draft';
+  }
+
+  function showAsk(key: number) {
+    const el = document.getElementById(`ask-${key}`);
+    el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    el?.querySelector('input')?.focus({ preventScroll: true });
   }
 
   async function run() {
@@ -187,7 +239,16 @@
   }
 
   const sourceLabel = (c: Candidate) =>
-    c.location_source === 'link' ? 'position du lien' : c.location_source === 'page' ? 'position lue sur la page' : c.location_source === 'geocode' ? 'position trouvée par recherche, à vérifier' : '';
+    c.location_source === 'link'
+      ? 'position du lien'
+      : c.location_source === 'page'
+        ? 'position lue sur la page'
+        : c.location_source === 'choice'
+          ? 'lieu choisi dans les suggestions'
+          : c.location_source === 'geocode'
+            ? 'position trouvée par recherche, à vérifier'
+            : '';
+  const where = (a: { address: string; city: string }) => [a.address, a.city].filter(Boolean).join(', ');
   const host = (u: string) => URL.parse(u)?.hostname.replace(/^www\./, '') ?? u;
   const osm = (r: Row) => `https://www.openstreetmap.org/?mlat=${r.lat}&mlon=${r.lng}#map=18/${r.lat}/${r.lng}`;
 </script>
@@ -228,6 +289,50 @@
             {/each}
           </ul>
           {#each m.warnings as w}<p class="muted small">{w}</p>{/each}
+        </div>
+      {:else if 'ask' in m}
+        {@const r = rowOf(m)}
+        <div class="msg bot ask" id={`ask-${m.ask}`}>
+          {#if m.state === 'located' && r}
+            <p class="settled">{@html icon('map-pin', 15)}<span><strong>{r.name}</strong> placée : {where(r) || `${r.lat?.toFixed(5)}, ${r.lng?.toFixed(5)}`}.{#if r.duplicate} Elle est déjà sur la carte, je l’ai décochée.{/if}</span></p>
+          {:else if m.state === 'draft'}
+            <p>« {m.name} » sera créée en brouillon, à placer ensuite sur la carte.</p>
+          {:else if !r}
+            <p class="muted">« {m.name} » n’est plus dans la liste.</p>
+          {:else}
+            <p>
+              {#if m.missed}Rien trouvé avec « {m.missed} ».{:else}Je n’ai pas trouvé <strong>{r.name}</strong>{r.city ? ` à ${r.city}` : ''}.{/if}
+              {r.alternatives.length ? 'C’est l’un de ceux-là ?' : 'Où se trouve ce lieu ?'}
+            </p>
+            {#if r.alternatives.length}
+              <ul class="choices">
+                {#each r.alternatives as alt}
+                  <li>
+                    <button type="button" onclick={() => choose(m, alt)} disabled={m.state === 'searching'}>
+                      <strong>{alt.name}</strong>
+                      <small>{where(alt) || 'Adresse inconnue'}{alt.duplicate ? ' · déjà sur la carte' : ''}</small>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            <form
+              class="reply"
+              onsubmit={(e) => {
+                e.preventDefault();
+                answer(m);
+              }}
+            >
+              <input
+                bind:value={m.reply}
+                placeholder={r.alternatives.length ? 'Sinon : ville, rue, quartier…' : 'Ville, rue, quartier…'}
+                aria-label={`Où se trouve ${r.name} ?`}
+                enterkeyhint="search"
+              />
+              <button class="btn small" disabled={m.reply.trim().length < 2 || m.state === 'searching'}>{m.state === 'searching' ? 'Recherche…' : 'Chercher'}</button>
+            </form>
+            <button type="button" class="link small" onclick={() => keepDraft(m)}>Garder en brouillon, je la placerai plus tard</button>
+          {/if}
         </div>
       {:else}
         <div class="msg bot">
@@ -301,7 +406,8 @@
           {#if r.lat !== null}
             <a href={osm(r)} target="_blank" rel="noopener noreferrer">{r.lat.toFixed(5)}, {r.lng?.toFixed(5)}</a> <span class="muted">· {sourceLabel(r)}</span>
           {:else}
-            Position introuvable : créée en brouillon, à placer ensuite sur la carte.
+            <span>À localiser{r.selected ? ' : sera créée en brouillon.' : '.'}</span>
+            {#if !r.selected}<button type="button" class="link" onclick={() => showAsk(r.key)}>Préciser où</button>{/if}
           {/if}
         </p>
 
@@ -460,6 +566,79 @@
       animation: none;
     }
   }
+  .ask {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .settled {
+    display: flex;
+    gap: 6px;
+    align-items: baseline;
+  }
+  .settled :global(svg) {
+    flex: none;
+    color: var(--accent);
+    transform: translateY(2px);
+  }
+  .choices {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .choices button {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 9px 12px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.15s, background-color 0.15s;
+  }
+  .choices button:hover:not(:disabled) {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+  }
+  .choices button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .choices small {
+    color: var(--muted);
+  }
+  .reply {
+    display: flex;
+    gap: 8px;
+  }
+  .reply input {
+    flex: 1;
+    min-width: 0;
+  }
+  .link {
+    align-self: flex-start;
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    cursor: pointer;
+  }
+  .link.small {
+    font-size: 0.85rem;
+    color: var(--muted);
+  }
   .created {
     display: flex;
     flex-wrap: wrap;
@@ -555,7 +734,10 @@
     color: var(--accent);
   }
   .pos.missing {
-    color: var(--meh);
+    font-weight: 600;
+  }
+  .pos .link {
+    font-weight: 400;
   }
   .toggles {
     display: flex;
