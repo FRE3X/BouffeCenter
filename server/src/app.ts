@@ -68,7 +68,7 @@ const api = new Hono<AuthEnv>()
         'GET /api/planning/shopping?week=YYYY-MM-DD (membre ; produits à 0 liés aux recettes de la semaine)',
         'PUT /api/planning/:date/:meal { recipe_ids } (membre ; meal = breakfast|lunch|dinner)',
         'GET /api/settings',
-        'PATCH /api/settings { map_private, recipes_private, planning_private, products_private, cellar_private, products_enabled, cellar_enabled } (admin ; une section privée répond 401 aux visiteurs, une section désactivée 404)',
+        'PATCH /api/settings { map_private, recipes_private, planning_private, products_private, cellar_private, products_enabled, cellar_enabled, map_default_view: { lat, lng, zoom, label } | null } (admin ; une section privée répond 401 aux visiteurs, une section désactivée 404)',
         'GET /api/integrations/grapeminds · PUT { api_key } · DELETE · POST /api/integrations/grapeminds/test (admin ; la clé n\'est jamais renvoyée)',
         'GET /api/integrations/ollama · PUT { url, model, token? } · DELETE · POST /api/integrations/ollama/test · POST /api/integrations/ollama/models { url, token? } (admin ; le jeton n\'est jamais renvoyé)',
         'POST /api/auth/login',

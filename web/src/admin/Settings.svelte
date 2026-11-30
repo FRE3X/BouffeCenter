@@ -1,16 +1,17 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { Settings } from '../lib/types';
+  import type { MapDefaultView, Settings } from '../lib/types';
   import { api, notify } from './client.svelte';
   import Backup from './Backup.svelte';
 
   let { settings = $bindable() }: { settings: Settings } = $props();
 
-  const optional: { key: keyof Settings; label: string }[] = [
+  type Toggle = 'products_enabled' | 'cellar_enabled' | 'map_private' | 'recipes_private' | 'planning_private' | 'products_private' | 'cellar_private';
+  const optional: { key: Toggle; label: string }[] = [
     { key: 'products_enabled', label: 'Section Produits' },
     { key: 'cellar_enabled', label: 'Section Cave' },
   ];
-  const sections: { key: keyof Settings; label: string }[] = [
+  const sections: { key: Toggle; label: string }[] = [
     { key: 'map_private', label: 'Carte privée' },
     { key: 'recipes_private', label: 'Recettes privées' },
     { key: 'planning_private', label: 'Planning privé' },
@@ -25,6 +26,29 @@
     } catch (e) {
       notify((e as Error).message, 'error');
     }
+  }
+
+  // Where the map opens when the visitor's location is not available.
+  const ZOOMS = [
+    { zoom: 14, label: 'Quartier' },
+    { zoom: 12, label: 'Ville' },
+    { zoom: 9, label: 'Région / île' },
+    { zoom: 6, label: 'Pays' },
+  ];
+  const zoomLabel = (z: number) => ZOOMS.find((o) => o.zoom === z)?.label ?? `zoom ${z}`;
+  let editingView = $state(false);
+  let view = $state<MapDefaultView & { address: string; city: string }>({ lat: 0, lng: 0, zoom: 12, label: '', address: '', city: '' });
+
+  function editView() {
+    const current = settings.map_default_view;
+    view = current ? { ...current, address: '', city: current.label } : { lat: 0, lng: 0, zoom: 12, label: '', address: '', city: '' };
+    editingView = true;
+  }
+
+  async function saveView() {
+    const { lat, lng, zoom } = view;
+    await update({ map_default_view: { lat, lng, zoom, label: (view.label || view.city || view.address).slice(0, 120) } });
+    editingView = false;
   }
 
   type GrapeMinds = { configured: boolean; usage: { month: string; count: number; limit: number } };
@@ -118,6 +142,48 @@
     bouton de connexion, et l'API leur répond 401. Par défaut, tout est public. Les membres gardent tout dans le back-office. Le stock
     des produits n'est jamais montré aux visiteurs.
   </p>
+</div>
+
+<div class="card">
+  <h2>Carte</h2>
+  <p class="muted hint top">
+    Si le visiteur a déjà autorisé la localisation, la carte s'ouvre autour de lui. Sinon, elle s'ouvre sur la vue par défaut ci-dessous, ou
+    cadre toutes les adresses si aucune n'est choisie. Un lien vers un tag ou une adresse garde son propre cadrage.
+  </p>
+  {#if !editingView}
+    <div class="status">
+      <span>
+        Vue par défaut :
+        <strong>{settings.map_default_view ? `${settings.map_default_view.label || 'lieu choisi'} · ${zoomLabel(settings.map_default_view.zoom)}` : 'toutes les adresses'}</strong>
+      </span>
+    </div>
+    <div class="actions">
+      <button class="btn small" onclick={editView}>{settings.map_default_view ? 'Modifier' : 'Choisir un lieu'}</button>
+      {#if settings.map_default_view}
+        <button class="btn small" onclick={() => update({ map_default_view: null })}>Revenir à toutes les adresses</button>
+      {/if}
+    </div>
+  {:else}
+    {#await import('./LocationPicker.svelte') then { default: LocationPicker }}
+      <LocationPicker bind:lat={view.lat} bind:lng={view.lng} bind:address={view.address} bind:city={view.city} onpick={(r) => (view.label = r.city || r.label)} />
+    {/await}
+    <label class="field view-label">
+      <span>Nom affiché ici</span>
+      <input bind:value={view.label} placeholder="Ex. : Guadeloupe" maxlength="120" />
+    </label>
+    <div class="field">
+      <span class="label">Cadrage</span>
+      <div class="actions">
+        {#each ZOOMS as o}
+          <button type="button" class="btn small" class:primary={view.zoom === o.zoom} onclick={() => (view.zoom = o.zoom)}>{o.label}</button>
+        {/each}
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn small" onclick={() => (editingView = false)}>Annuler</button>
+      <button class="btn small primary" onclick={saveView} disabled={view.lat === 0 && view.lng === 0}>Enregistrer la vue</button>
+    </div>
+  {/if}
 </div>
 
 <div class="card">
@@ -242,8 +308,12 @@
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     gap: 8px;
     margin-bottom: 12px;
+  }
+  .view-label {
+    margin-top: 12px;
   }
   .key {
     display: flex;

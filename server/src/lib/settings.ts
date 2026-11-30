@@ -10,7 +10,10 @@ export type Settings = {
   cellar_private: boolean;
   products_enabled: boolean;
   cellar_enabled: boolean;
+  /** Where the map opens when the visitor's location is not available; null frames every place. */
+  map_default_view: MapView | null;
 };
+export type MapView = { lat: number; lng: number; zoom: number; label: string };
 export type Section = 'map' | 'recipes' | 'planning' | 'products' | 'cellar';
 
 const DEFAULTS: Settings = {
@@ -21,6 +24,7 @@ const DEFAULTS: Settings = {
   cellar_private: false,
   products_enabled: true,
   cellar_enabled: true,
+  map_default_view: null,
 };
 
 /** Settings are stored as JSON strings in a key/value table; unknown keys are ignored. */

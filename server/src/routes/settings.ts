@@ -15,6 +15,14 @@ const settingsInput = z
     cellar_private: z.boolean(),
     products_enabled: z.boolean(),
     cellar_enabled: z.boolean(),
+    map_default_view: z
+      .object({
+        lat: z.number().min(-90).max(90),
+        lng: z.number().min(-180).max(180),
+        zoom: z.number().min(1).max(18),
+        label: z.string().trim().max(120).default(''),
+      })
+      .nullable(),
   })
   .partial();
 

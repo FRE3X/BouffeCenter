@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import maplibregl, { mapStyle } from '../lib/maplibre';
   import type { GeoJSONSource, Map as MLMap, Marker, Popup, PositionAnchor } from 'maplibre-gl';
-  import type { Category, Product, ProductList, RecipeCard, RecipeList } from '../lib/types';
+  import type { Category, MapDefaultView, Product, ProductList, RecipeCard, RecipeList } from '../lib/types';
   import { productHref, productSubtitle } from '../lib/products';
   import { isMember, onMember } from '../lib/member';
   import QuickAdd from './QuickAdd.svelte';
@@ -31,7 +31,7 @@
   };
   type Feature = { type: 'Feature'; id: number; geometry: { type: 'Point'; coordinates: [number, number] }; properties: Props };
 
-  let { features, categories }: { features: Feature[]; categories: Category[] } = $props();
+  let { features, categories, defaultView = null }: { features: Feature[]; categories: Category[]; defaultView?: MapDefaultView | null } = $props();
 
   let container: HTMLDivElement;
   let map: MLMap | undefined;
@@ -279,22 +279,48 @@
   }
 
   onMount(() => {
+    // Opening view: a shared tag frames its places; otherwise the admin's default view if set,
+    // else every place. The visitor's own position (below) wins when location is already allowed.
+    const framed = activeTag && visible.length ? visible : features;
     const bounds = new maplibregl.LngLatBounds();
-    features.forEach((f) => bounds.extend(f.geometry.coordinates));
+    framed.forEach((f) => bounds.extend(f.geometry.coordinates));
+    const useDefault = defaultView && !activeTag && !initialSlug;
 
     map = new maplibregl.Map({
       container,
       style: mapStyle(),
-      center: [2.3488, 48.8534],
-      zoom: 11,
+      center: useDefault ? [defaultView.lng, defaultView.lat] : [2.3488, 48.8534],
+      zoom: useDefault ? defaultView.zoom : 11,
       attributionControl: { compact: true },
-      ...(features.length ? { bounds, fitBoundsOptions: { padding: { top: activeTag ? 170 : 120, bottom: 70 + tabbarHeight(), left: 70, right: 90 }, maxZoom: 14 } } : {}),
+      ...(!useDefault && framed.length
+        ? { bounds, fitBoundsOptions: { padding: { top: activeTag ? 170 : 120, bottom: 70 + tabbarHeight(), left: 70, right: 90 }, maxZoom: 14 } }
+        : {}),
     });
     map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
-    map.addControl(
-      new maplibregl.GeolocateControl({ positionOptions: { enableHighAccuracy: true }, trackUserLocation: false }),
-      'bottom-right',
-    );
+    const geolocate = new maplibregl.GeolocateControl({
+      positionOptions: { enableHighAccuracy: true },
+      trackUserLocation: false,
+      fitBoundsOptions: { maxZoom: 14 },
+    });
+    map.addControl(geolocate, 'bottom-right');
+
+    // Never prompt on page load: only centre on the visitor when they already allowed location,
+    // and give up if they start moving the map before the position arrives.
+    let userMoved = false;
+    map.on('movestart', (e) => {
+      if ((e as { originalEvent?: Event }).originalEvent) userMoved = true;
+    });
+    if (!activeTag && !initialSlug && navigator.permissions) {
+      navigator.permissions
+        .query({ name: 'geolocation' })
+        .then((status) => {
+          if (status.state !== 'granted') return;
+          const go = () => !userMoved && geolocate.trigger();
+          if (map!.loaded()) go();
+          else map!.once('load', go);
+        })
+        .catch(() => {});
+    }
 
     const byId = new Map(features.map((f) => [f.properties.id, f]));
     const canHover = matchMedia('(hover: hover) and (pointer: fine)').matches;

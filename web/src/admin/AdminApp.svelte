@@ -16,6 +16,7 @@
     cellar_private: false,
     products_enabled: true,
     cellar_enabled: true,
+    map_default_view: null,
     grapeminds_enabled: false,
     ollama_enabled: false,
   });

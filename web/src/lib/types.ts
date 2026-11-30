@@ -91,9 +91,12 @@ export type Settings = {
   cellar_private: boolean;
   products_enabled: boolean;
   cellar_enabled: boolean;
+  /** Where the map opens without the visitor's location; null frames every place. */
+  map_default_view: MapDefaultView | null;
   grapeminds_enabled: boolean;
   ollama_enabled: boolean;
 };
+export type MapDefaultView = { lat: number; lng: number; zoom: number; label: string };
 export type Section = 'map' | 'recipes' | 'planning' | 'products' | 'cellar';
 export type ProductKind = 'pantry' | 'wine';
 export type WineType = 'red' | 'white' | 'rose' | 'sparkling' | 'sweet' | 'spirit' | 'beer' | 'other';
