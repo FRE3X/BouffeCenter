@@ -49,6 +49,8 @@ const api = new Hono<AuthEnv>()
         'GET /api/places/geojson',
         'GET /api/places?q=&category=&tag=',
         'GET /api/places/:idOrSlug',
+        'POST /api/places/import/analyze { url, note? } (membre) : lit un lien (Google Maps, site, Instagram, TikTok) et renvoie { candidates, warnings } à valider, rien n\'est enregistré ; Ollama complète si configuré',
+        'POST /api/places/batch { places: [{ name, lat?, lng?, …, image_url?, image_credit? }] } (membre, 50 max) : crée plusieurs adresses, sans position elles restent en brouillon',
         'GET /api/recipes?q=&category=&tag=a,b (tous les tags requis)&limit=&offset=',
         'GET /api/recipes/:idOrSlug',
         'PUT /api/recipes/:id/products { product_ids } (auteur ou admin ; produits conseillés et accords mets-vins)',

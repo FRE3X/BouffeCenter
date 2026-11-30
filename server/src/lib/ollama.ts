@@ -101,11 +101,51 @@ export type RecipeDraft = {
 
 // A small server rarely runs two generations well: one at a time.
 let busy = false;
+const BUSY = 'Ollama est déjà en train de travailler, réessayez dans un instant';
 
-export async function generateRecipeDraft(prompt: string): Promise<RecipeDraft> {
+/**
+ * One structured chat call (`format` = JSON schema), returning the parsed JSON.
+ * Every Ollama feature goes through here, so they share the same one-at-a-time lock.
+ */
+export async function ollamaJson(
+  system: string,
+  user: string,
+  schema: object,
+  opts: { temperature?: number; busyMessage?: string } = {},
+): Promise<unknown> {
   const config = ollamaConfig();
   if (!config) fail(404, 'Connexion Ollama non configurée');
-  if (busy) fail(429, 'Une recette est déjà en cours de génération, réessayez dans un instant');
+  if (busy) fail(429, opts.busyMessage ?? BUSY);
+  busy = true;
+  let content: string;
+  try {
+    const data = await call<{ message?: { content?: string } }>(config.url, config.token, '/api/chat', {
+      method: 'POST',
+      timeout: 240_000,
+      body: JSON.stringify({
+        model: config.model,
+        stream: false,
+        format: schema,
+        options: { temperature: opts.temperature ?? 0.6 },
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: user },
+        ],
+      }),
+    });
+    content = data.message?.content ?? '';
+  } finally {
+    busy = false;
+  }
+  try {
+    return JSON.parse(content);
+  } catch {
+    fail(502, 'La réponse d\'Ollama est inexploitable, réessayez');
+  }
+}
+
+export async function generateRecipeDraft(prompt: string): Promise<RecipeDraft> {
+  if (!ollamaConfig()) fail(404, 'Connexion Ollama non configurée');
 
   // Reuse the site's own vocabulary so the draft fits in.
   const categories = q.all<{ id: number; name: string }>("SELECT id, name FROM categories WHERE applies_to != 'places' ORDER BY sort, name");
@@ -145,31 +185,10 @@ export async function generateRecipeDraft(prompt: string): Promise<RecipeDraft> 
     .filter(Boolean)
     .join('\n');
 
-  busy = true;
-  let content: string;
-  try {
-    const data = await call<{ message?: { content?: string } }>(config.url, config.token, '/api/chat', {
-      method: 'POST',
-      timeout: 240_000,
-      body: JSON.stringify({
-        model: config.model,
-        stream: false,
-        format: schema,
-        options: { temperature: 0.6 },
-        messages: [
-          { role: 'system', content: system },
-          { role: 'user', content: prompt },
-        ],
-      }),
-    });
-    content = data.message?.content ?? '';
-  } finally {
-    busy = false;
-  }
-
+  const raw = await ollamaJson(system, prompt, schema, { busyMessage: BUSY });
   let parsed: z.infer<typeof draftSchema>;
   try {
-    parsed = draftSchema.parse(JSON.parse(content));
+    parsed = draftSchema.parse(raw);
   } catch {
     fail(502, 'La réponse d\'Ollama est inexploitable, réessayez ou reformulez la demande');
   }

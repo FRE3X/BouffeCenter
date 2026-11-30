@@ -5,7 +5,8 @@ import { q, tx } from '../db.ts';
 import { type AuthEnv, assertCanEdit, requireUser } from '../lib/auth.ts';
 import { listImages, now, uniqueSlug } from '../lib/content.ts';
 import { fail, idOrSlug, parseId } from '../lib/http.ts';
-import { imageUrls, removeImageFiles } from '../lib/images.ts';
+import { imageUrls, processImage, removeImageFiles } from '../lib/images.ts';
+import { analyzeLink, fetchImage } from '../lib/placeimport.ts';
 import { assertSectionVisible, isLocked, isPrivate } from '../lib/settings.ts';
 import { cleanTags, iconName, normalize, parseJsonArray, searchClause } from '../lib/text.ts';
 
@@ -149,6 +150,49 @@ function getRow(id: number) {
   return row;
 }
 
+function insertPlace(body: z.infer<typeof placeInput>, authorId: number): number {
+  const tags = cleanTags(body.tags ?? []);
+  const data = {
+    name: body.name,
+    city: body.city ?? '',
+    address: body.address ?? '',
+    description: body.description ?? '',
+    tags,
+    category_id: body.category_id ?? null,
+  };
+  return q.insert(
+    `INSERT INTO places (slug, name, category_id, lat, lng, address, city, price_level, tags, description,
+       website, phone, instagram, hours, icon, tried, published, search, author_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      uniqueSlug('places', `${body.name} ${data.city}`),
+      body.name,
+      data.category_id,
+      body.lat ?? 0,
+      body.lng ?? 0,
+      data.address,
+      data.city,
+      body.price_level ?? null,
+      JSON.stringify(tags),
+      data.description,
+      body.website ?? '',
+      body.phone ?? '',
+      body.instagram ?? '',
+      body.hours ?? '',
+      body.icon ?? null,
+      body.tried ? 1 : 0,
+      body.published ? 1 : 0,
+      buildSearch(data),
+      authorId,
+    ],
+  );
+}
+
+const batchItem = placeInput.extend({
+  image_url: z.string().url().max(2000).nullish(),
+  image_credit: z.string().trim().max(120).nullish(),
+});
+
 export const places = new Hono<AuthEnv>()
   /** Compact GeoJSON for the public map: one request, cached by the browser. */
   .get('/geojson', (c) => {
@@ -208,43 +252,49 @@ export const places = new Hono<AuthEnv>()
 
   .post('/', validate('json', placeInput), (c) => {
     const user = requireUser(c);
-    const body = c.req.valid('json');
-    const tags = cleanTags(body.tags ?? []);
-    const data = {
-      name: body.name,
-      city: body.city ?? '',
-      address: body.address ?? '',
-      description: body.description ?? '',
-      tags,
-      category_id: body.category_id ?? null,
-    };
-    const id = q.insert(
-      `INSERT INTO places (slug, name, category_id, lat, lng, address, city, price_level, tags, description,
-         website, phone, instagram, hours, icon, tried, published, search, author_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        uniqueSlug('places', `${body.name} ${data.city}`),
-        body.name,
-        data.category_id,
-        body.lat ?? 0,
-        body.lng ?? 0,
-        data.address,
-        data.city,
-        body.price_level ?? null,
-        JSON.stringify(tags),
-        data.description,
-        body.website ?? '',
-        body.phone ?? '',
-        body.instagram ?? '',
-        body.hours ?? '',
-        body.icon ?? null,
-        body.tried ? 1 : 0,
-        body.published ? 1 : 0,
-        buildSearch(data),
-        user.id,
-      ],
+    return c.json(serialize(getRow(insertPlace(c.req.valid('json'), user.id))), 201);
+  })
+
+  /** Reads one pasted link and returns place candidates to review; nothing is saved. */
+  .post('/import/analyze', validate('json', z.object({ url: z.string().trim().url('Lien invalide').max(2000), note: z.string().trim().max(1000).default('') })), async (c) => {
+    requireUser(c);
+    const { url, note } = c.req.valid('json');
+    return c.json(await analyzeLink(url, note));
+  })
+
+  /**
+   * Creates reviewed candidates in one go. A place without a position is kept as a draft.
+   * Photos (`image_url`) are downloaded afterwards, best effort, and credited to their source.
+   */
+  .post('/batch', validate('json', z.object({ places: z.array(batchItem).min(1).max(50) })), async (c) => {
+    const user = requireUser(c);
+    const items = c.req.valid('json').places;
+    const ids = tx(() =>
+      items.map(({ image_url: _, image_credit: __, ...item }) => {
+        const located = item.lat !== undefined && item.lng !== undefined && (item.lat !== 0 || item.lng !== 0);
+        return insertPlace({ ...item, published: Boolean(item.published) && located }, user.id);
+      }),
     );
-    return c.json(serialize(getRow(id)), 201);
+    const created = [];
+    for (const [i, item] of items.entries()) {
+      let photo: boolean | null = null;
+      if (item.image_url) {
+        try {
+          const processed = await processImage(await fetchImage(item.image_url));
+          q.run(
+            `INSERT INTO images (id, kind, owner_id, user_id, width, height, alt, position, in_gallery, credit)
+             VALUES (?, 'place', ?, ?, ?, ?, ?, 0, 1, ?)`,
+            [processed.id, ids[i], user.id, processed.width, processed.height, item.name, item.image_credit ?? null],
+          );
+          photo = true;
+        } catch {
+          photo = false;
+        }
+      }
+      const row = serialize(getRow(ids[i]));
+      created.push({ id: row.id, slug: row.slug, name: row.name, published: row.published, photo });
+    }
+    return c.json({ created }, 201);
   })
 
   .patch('/:id', validate('json', placeInput.partial()), (c) => {

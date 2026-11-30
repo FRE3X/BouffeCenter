@@ -1,0 +1,604 @@
+import { z } from 'zod';
+import { q } from '../db.ts';
+import { fail } from './http.ts';
+import { ollamaConfigured, ollamaJson } from './ollama.ts';
+import { FetchBlocked, decodeText, safeGet } from './safefetch.ts';
+import { cleanTags, normalize } from './text.ts';
+
+/**
+ * Turns a pasted link (Google Maps, a restaurant's site, an Instagram or TikTok post) into
+ * place candidates for a member to review. Nothing is saved here.
+ *
+ * Facts read from the link itself win over the model: coordinates in a Google Maps URL,
+ * schema.org data (JSON-LD) on a restaurant site. Ollama, when configured, reads the rest of the
+ * page to fill the name, category, tags and practical info, and finds several places in a
+ * "top 5" post. Positions never come from the model: from the link, the page or Photon.
+ */
+
+export type Candidate = {
+  name: string;
+  address: string;
+  city: string;
+  lat: number | null;
+  lng: number | null;
+  location_source: 'link' | 'page' | 'geocode' | null;
+  category_id: number | null;
+  tags: string[];
+  price_level: number | null;
+  phone: string;
+  website: string;
+  instagram: string;
+  hours: string;
+  description: string;
+  image_url: string | null;
+  image_credit: string | null;
+  source_url: string;
+  duplicate: { id: number; slug: string; name: string } | null;
+};
+
+export type LinkKind = 'google' | 'instagram' | 'tiktok' | 'web';
+export type Analysis = { url: string; kind: LinkKind; candidates: Candidate[]; warnings: string[] };
+
+type Facts = {
+  name?: string;
+  address?: string;
+  city?: string;
+  lat?: number;
+  lng?: number;
+  location_source?: 'link' | 'page';
+  phone?: string;
+  website?: string;
+  instagram?: string;
+  hours?: string;
+  price_level?: number;
+  cuisine?: string;
+  image?: string;
+};
+
+type Page = {
+  kind: LinkKind;
+  url: URL;
+  title: string;
+  description: string;
+  siteName: string;
+  image: string | null;
+  text: string;
+  facts: Facts[];
+};
+
+// ---------------------------------------------------------------------------
+// HTML helpers (no DOM parser on the server: regexes on a size-capped page are enough).
+
+const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', eacute: 'é', egrave: 'è', agrave: 'à', ccedil: 'ç', ocirc: 'ô', ecirc: 'ê', rsquo: '’', lsquo: '‘', laquo: '«', raquo: '»', hellip: '…', euro: '€' };
+
+function decodeEntities(s: string) {
+  return s.replace(/&(#x[\da-f]+|#\d+|\w+);/gi, (m, e: string) => {
+    if (e[0] === '#') {
+      const code = e[1] === 'x' || e[1] === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+      return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : m;
+    }
+    return ENTITIES[e.toLowerCase()] ?? m;
+  });
+}
+
+const clean = (s: string | undefined | null, max = 300) => decodeEntities(String(s ?? '')).replace(/\s+/g, ' ').trim().slice(0, max);
+
+function metaTags(html: string) {
+  const meta = new Map<string, string>();
+  for (const [tag] of html.matchAll(/<meta\b[^>]*>/gi)) {
+    const key = tag.match(/\b(?:property|name|itemprop)\s*=\s*["']([^"']+)["']/i)?.[1]?.toLowerCase();
+    const content = tag.match(/\bcontent\s*=\s*"([^"]*)"/i)?.[1] ?? tag.match(/\bcontent\s*=\s*'([^']*)'/i)?.[1];
+    if (key && content !== undefined && !meta.has(key)) meta.set(key, decodeEntities(content));
+  }
+  return meta;
+}
+
+function visibleText(html: string, max = 5000) {
+  return clean(
+    html
+      .replace(/<(script|style|noscript|svg|template|iframe)\b[\s\S]*?<\/\1>/gi, ' ')
+      .replace(/<!--[\s\S]*?-->/g, ' ')
+      .replace(/<(br|p|div|li|h\d|tr|section|article)\b[^>]*>/gi, '\n')
+      .replace(/<[^>]+>/g, ' '),
+    max,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// schema.org (JSON-LD)
+
+const PLACE_TYPES = /restaurant|foodestablishment|cafe|coffee|bakery|bar|pub|winery|brewery|distillery|icecream|fastfood|localbusiness|store|deli/i;
+const DAYS: Record<string, string> = { mo: 'Lun', tu: 'Mar', we: 'Mer', th: 'Jeu', fr: 'Ven', sa: 'Sam', su: 'Dim', monday: 'Lun', tuesday: 'Mar', wednesday: 'Mer', thursday: 'Jeu', friday: 'Ven', saturday: 'Sam', sunday: 'Dim' };
+
+const day = (d: string) => DAYS[d.toLowerCase().replace(/^https?:\/\/schema\.org\//, '')] ?? d;
+const time = (t: string) => t.replace(/^(\d{1,2}):(\d{2})(:\d{2})?$/, (_, h: string, m: string) => `${Number(h)}h${m === '00' ? '' : m}`);
+
+function hoursText(node: Record<string, unknown>): string | undefined {
+  const lines: string[] = [];
+  const oh = node.openingHours;
+  for (const entry of Array.isArray(oh) ? oh : oh ? [oh] : []) {
+    // "Mo-Fr 12:00-14:30" → "Lun–Ven 12h–14h30"
+    lines.push(
+      String(entry)
+        .replace(/\b(Mo|Tu|We|Th|Fr|Sa|Su)\b/g, (d) => day(d))
+        .replace(/(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})/g, (_, a: string, b: string) => `${time(a)}–${time(b)}`)
+        .replace(/(\p{L}{3})-(\p{L}{3})/gu, '$1–$2'),
+    );
+  }
+  const spec = node.openingHoursSpecification;
+  for (const s of (Array.isArray(spec) ? spec : spec ? [spec] : []) as Record<string, unknown>[]) {
+    const days = (Array.isArray(s.dayOfWeek) ? s.dayOfWeek : [s.dayOfWeek]).filter(Boolean).map((d) => day(String(d)));
+    if (s.opens && s.closes) lines.push(`${days.join(', ')} ${time(String(s.opens))}–${time(String(s.closes))}`);
+  }
+  return lines.length ? lines.join('\n').slice(0, 1000) : undefined;
+}
+
+function priceLevel(range: unknown): number | undefined {
+  const s = String(range ?? '');
+  const symbols = s.match(/[€$£]/g)?.length ?? 0;
+  if (symbols >= 1 && symbols <= 4 && !/\d/.test(s)) return symbols;
+  const max = Math.max(...(s.match(/\d+/g)?.map(Number) ?? [0]));
+  if (!max) return undefined;
+  return max <= 15 ? 1 : max <= 35 ? 2 : max <= 60 ? 3 : 4;
+}
+
+function firstString(v: unknown): string | undefined {
+  if (typeof v === 'string') return v;
+  if (Array.isArray(v)) return firstString(v[0]);
+  if (v && typeof v === 'object') return firstString((v as Record<string, unknown>).url ?? (v as Record<string, unknown>)['@id']);
+  return undefined;
+}
+
+function instagramHandle(url: string | undefined): string | undefined {
+  const m = url?.match(/instagram\.com\/([A-Za-z0-9._]{2,30})\/?(?:[?#]|$)/i);
+  return m && !['p', 'reel', 'reels', 'explore', 'stories', 'tv', 'accounts'].includes(m[1].toLowerCase()) ? m[1] : undefined;
+}
+
+function jsonLdFacts(html: string): Facts[] {
+  const nodes: Record<string, unknown>[] = [];
+  const walk = (v: unknown) => {
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (!v || typeof v !== 'object') return;
+    const o = v as Record<string, unknown>;
+    if (o['@graph']) walk(o['@graph']);
+    const type = [o['@type']].flat().join(' ');
+    if (PLACE_TYPES.test(type) && o.name) nodes.push(o);
+  };
+  for (const [, body] of html.matchAll(/<script[^>]+type\s*=\s*["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
+    try {
+      walk(JSON.parse(body.trim()));
+    } catch {}
+  }
+  return nodes.slice(0, 10).map((n) => {
+    const addr = (Array.isArray(n.address) ? n.address[0] : n.address) as Record<string, unknown> | string | undefined;
+    const geo = n.geo as Record<string, unknown> | undefined;
+    const lat = Number(geo?.latitude);
+    const lng = Number(geo?.longitude);
+    const sameAs = [n.sameAs].flat().map(String);
+    const hasGeo = Number.isFinite(lat) && Number.isFinite(lng) && (lat !== 0 || lng !== 0) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+    return {
+      name: clean(String(n.name), 120),
+      address: typeof addr === 'string' ? clean(addr) : clean([addr?.streetAddress].flat().join(' ')),
+      city: typeof addr === 'object' ? clean(String(addr?.addressLocality ?? ''), 120) : undefined,
+      ...(hasGeo ? { lat, lng, location_source: 'page' as const } : {}),
+      phone: clean(String(n.telephone ?? ''), 40) || undefined,
+      website: firstString(n.url),
+      instagram: sameAs.map(instagramHandle).find(Boolean),
+      hours: hoursText(n),
+      price_level: priceLevel(n.priceRange),
+      cuisine: clean([n.servesCuisine].flat().filter(Boolean).join(', '), 120) || undefined,
+      image: firstString(n.image),
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Google Maps links: everything useful is in the (unshortened) URL; the page itself is a JS app.
+
+const isGoogleMaps = (u: URL) => /(^|\.)google\.[a-z.]+$/.test(u.hostname) && (u.pathname.startsWith('/maps') || u.searchParams.has('cid'));
+const isGoogleShort = (u: URL) => u.hostname === 'maps.app.goo.gl' || u.hostname === 'goo.gl' || u.hostname === 'g.co';
+
+function googleFacts(u: URL): Facts {
+  // Consent interstitial: the real URL is in `continue`.
+  if (u.hostname.startsWith('consent.') && u.searchParams.get('continue')) {
+    try {
+      u = new URL(u.searchParams.get('continue')!);
+    } catch {}
+  }
+  const path = decodeURIComponent(u.pathname.replace(/\+/g, ' '));
+  const facts: Facts = {};
+  // !3d<lat>!4d<lng> is the place's pin; @lat,lng only the view centre.
+  const pin = u.href.match(/!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/);
+  const view = path.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
+  const qParam = u.searchParams.get('q') ?? u.searchParams.get('query') ?? '';
+  const qCoords = qParam.match(/^\s*(-?\d+\.\d+)\s*,\s*(-?\d+\.\d+)\s*$/);
+  const coords = pin ?? qCoords ?? view;
+  if (coords) Object.assign(facts, { lat: Number(coords[1]), lng: Number(coords[2]), location_source: 'link' });
+
+  const label = path.match(/\/maps\/(?:place|search)\/([^/@]+)/)?.[1] ?? (qCoords ? '' : qParam);
+  if (label) {
+    // "Le Comptoir, 9 Carrefour de l'Odéon, 75006 Paris" → name + address + city
+    const [name, ...rest] = label.split(',').map((s) => s.trim()).filter(Boolean);
+    facts.name = clean(name, 120);
+    if (rest.length) {
+      const last = rest[rest.length - 1];
+      const city = last.replace(/^\d{4,5}\s*/, '').trim();
+      facts.city = clean(city, 120);
+      facts.address = clean(rest.slice(0, -1).join(', '), 300);
+    }
+  }
+  return facts;
+}
+
+// ---------------------------------------------------------------------------
+
+function kindOf(u: URL): LinkKind {
+  if (isGoogleMaps(u) || isGoogleShort(u)) return 'google';
+  if (/(^|\.)instagram\.com$/.test(u.hostname) || u.hostname === 'instagr.am') return 'instagram';
+  if (/(^|\.)tiktok\.com$/.test(u.hostname)) return 'tiktok';
+  return 'web';
+}
+
+async function tiktokOembed(u: URL): Promise<{ title: string; author: string; image: string | null }> {
+  const res = await safeGet(`https://www.tiktok.com/oembed?url=${encodeURIComponent(u.href)}`, { maxBytes: 200_000, accept: 'application/json' });
+  if (res.status !== 200) throw new FetchBlocked('TikTok n’a pas renvoyé la vidéo (privée ou supprimée ?)');
+  const data = JSON.parse(res.body.toString('utf8')) as { title?: string; author_name?: string; thumbnail_url?: string };
+  return { title: clean(data.title, 2000), author: clean(data.author_name, 100), image: data.thumbnail_url ?? null };
+}
+
+async function readPage(input: string): Promise<Page> {
+  const first = new URL(input);
+  const kind = kindOf(first);
+
+  if (kind === 'google') {
+    const res = await safeGet(first, { maxBytes: 300_000, stopAt: (u) => isGoogleMaps(u) || u.hostname.startsWith('consent.') });
+    const facts = googleFacts(res.url);
+    if (!facts.name && facts.lat === undefined) throw new FetchBlocked('Ce lien Google Maps ne contient ni nom ni position : ouvrez le lieu puis « Partager »');
+    return { kind, url: res.url, title: facts.name ?? '', description: '', siteName: 'Google Maps', image: null, text: '', facts: [facts] };
+  }
+
+  if (kind === 'tiktok') {
+    let canonical = first;
+    if (first.hostname.startsWith('vm.') || first.hostname.startsWith('vt.')) {
+      canonical = (await safeGet(first, { maxBytes: 100_000, stopAt: (u) => u.pathname.includes('/video/') })).url;
+    }
+    const o = await tiktokOembed(canonical);
+    return { kind, url: canonical, title: o.author, description: o.title, siteName: 'TikTok', image: o.image, text: '', facts: [] };
+  }
+
+  const res = await safeGet(first, { maxBytes: 1_500_000 });
+  if (res.status === 404 || res.status === 410) throw new FetchBlocked('Page introuvable (404)');
+  if (res.status === 401 || res.status === 403 || res.status === 429) throw new FetchBlocked('Le site refuse la lecture automatique de cette page');
+  if (res.status >= 400) throw new FetchBlocked(`Le site a répondu une erreur (${res.status})`);
+  if (!/html|xml/i.test(res.contentType)) throw new FetchBlocked('Ce lien n’est pas une page web');
+  const html = decodeText(res);
+  const meta = metaTags(html);
+  const title = clean(meta.get('og:title') ?? html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1], 300);
+  const description = clean(meta.get('og:description') ?? meta.get('description'), 2000);
+  const facts = jsonLdFacts(html);
+
+  // Position in meta tags (place:location:*, geo.position, ICBM) or an embedded Google Maps link.
+  const metaLat = Number(meta.get('place:location:latitude') ?? meta.get('og:latitude') ?? meta.get('geo.position')?.split(/[;,]/)[0] ?? meta.get('icbm')?.split(',')[0]);
+  const metaLng = Number(meta.get('place:location:longitude') ?? meta.get('og:longitude') ?? meta.get('geo.position')?.split(/[;,]/)[1] ?? meta.get('icbm')?.split(',')[1]);
+  if (facts.length <= 1) {
+    let point: Facts | undefined;
+    if (Number.isFinite(metaLat) && Number.isFinite(metaLng) && (metaLat || metaLng)) point = { lat: metaLat, lng: metaLng, location_source: 'page' };
+    else {
+      const embed = html.match(/https?:\/\/(?:www\.)?google\.[a-z.]+\/maps[^"'\s<>]*/i)?.[0];
+      if (embed) {
+        try {
+          const g = googleFacts(new URL(decodeEntities(embed)));
+          if (g.lat !== undefined) point = { lat: g.lat, lng: g.lng, location_source: 'page' };
+        } catch {}
+      }
+    }
+    if (point) {
+      if (facts[0] && facts[0].lat === undefined) Object.assign(facts[0], point);
+      else if (!facts.length) facts.push(point);
+    }
+  }
+  const pageInstagram = kind === 'web' ? [...html.matchAll(/href\s*=\s*["'](https?:\/\/(?:www\.)?instagram\.com\/[^"']+)["']/gi)].map((m) => instagramHandle(m[1])).find(Boolean) : undefined;
+  const pagePhone = html.match(/href\s*=\s*["']tel:([+\d\s().-]{6,25})["']/i)?.[1]?.trim();
+  // A guide or a magazine links to its own accounts and lists the place deep in its tree:
+  // page-level links only describe the place on what looks like its own site (a short path).
+  const ownSite = res.url.pathname.split('/').filter(Boolean).length <= 1;
+  for (const f of facts) {
+    if (f.website && !ownSite && URL.parse(f.website, res.url)?.hostname === res.url.hostname) f.website = undefined;
+  }
+  if (kind === 'web' && facts.length === 1 && ownSite) {
+    facts[0].instagram ??= pageInstagram;
+    facts[0].phone ??= pagePhone;
+    facts[0].website ??= `${res.url.origin}/`;
+  }
+
+  const image = meta.get('og:image') ?? meta.get('twitter:image') ?? facts.find((f) => f.image)?.image ?? null;
+  return {
+    kind,
+    url: res.url,
+    title,
+    description,
+    siteName: clean(meta.get('og:site_name'), 80),
+    image: image ? new URL(image, res.url).href : null,
+    text: kind === 'web' ? visibleText(html) : '',
+    facts,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Ollama
+
+const modelPlace = z.object({
+  name: z.string().trim().max(120).catch(''),
+  address: z.string().trim().max(300).catch(''),
+  city: z.string().trim().max(120).catch(''),
+  category: z.string().trim().max(80).catch(''),
+  tags: z.array(z.string().trim().max(40)).catch([]),
+  price_level: z.number().int().min(0).max(4).catch(0),
+  phone: z.string().trim().max(40).catch(''),
+  website: z.string().trim().max(300).catch(''),
+  instagram: z.string().trim().max(60).catch(''),
+  hours: z.string().trim().max(1000).catch(''),
+  description: z.string().trim().max(500).catch(''),
+});
+type ModelPlace = z.infer<typeof modelPlace>;
+
+const vocabulary = () => ({
+  categories: q.all<{ id: number; name: string }>("SELECT id, name FROM categories WHERE applies_to != 'recipes' ORDER BY sort, name"),
+  tags: q
+    .all<{ value: string }>('SELECT value FROM places, json_each(places.tags) GROUP BY value ORDER BY count(*) DESC, value LIMIT 50')
+    .map((t) => t.value),
+});
+
+async function askModel(page: Page, note: string, vocab: ReturnType<typeof vocabulary>): Promise<ModelPlace[]> {
+  const str = { type: 'string' };
+  const schema = {
+    type: 'object',
+    properties: {
+      places: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: str,
+            address: str,
+            city: str,
+            category: vocab.categories.length ? { type: 'string', enum: [...vocab.categories.map((c) => c.name), ''] } : str,
+            tags: { type: 'array', items: str },
+            price_level: { type: 'integer', minimum: 0, maximum: 4 },
+            phone: str,
+            website: str,
+            instagram: str,
+            hours: str,
+            description: str,
+          },
+          required: ['name', 'address', 'city', 'category', 'tags', 'price_level', 'description'],
+        },
+      },
+    },
+    required: ['places'],
+  };
+  const system = [
+    'Tu extrais des adresses (restaurants, bistrots, bars, cafés, boulangeries, pâtisseries, caves, épiceries fines…) du contenu d\'une page web ou d\'un post.',
+    'Réponds uniquement avec un objet JSON conforme au schéma, en français.',
+    'N\'invente jamais : chaîne vide (ou 0) quand l\'information n\'est pas dans le contenu.',
+    'places : un élément par lieu précis mentionné. En général un seul ; plusieurs pour un article ou un post « top 5 ». Liste vide si aucun lieu précis.',
+    'name : le nom du lieu seul, sans ville ni slogan. address : numéro et rue. city : la ville seule (« Paris », sans arrondissement).',
+    vocab.categories.length ? `category : la plus proche parmi : ${vocab.categories.map((c) => c.name).join(', ')} (chaîne vide si aucune ne convient).` : '',
+    `tags : 0 à 5 mots-clés courts en minuscules sans « # » (cuisine, spécialité, ambiance)${vocab.tags.length ? `, de préférence parmi : ${vocab.tags.join(', ')}` : ''}.`,
+    'price_level : 1 (moins de 15 € par personne), 2 (15–35 €), 3 (35–60 €), 4 (plus de 60 €), 0 si inconnu.',
+    'phone, website (site officiel du lieu), instagram (compte du lieu lui-même sans @, jamais celui de l\'auteur du post), hours (horaires en français, court, ex. « Mar–Sam 12h–14h30, 19h–22h30 »).',
+    'description : une phrase de ta plume (ne recopie pas le texte), 25 mots au plus, qui dit ce qu\'on y mange ou boit.',
+    'Si une note du membre est fournie, elle prime sur le contenu de la page.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const user = [
+    `Lien : ${page.url.href}`,
+    `Source : ${page.siteName || page.url.hostname}`,
+    note ? `Note du membre : ${note}` : '',
+    page.facts.length ? `Données structurées (fiables) : ${JSON.stringify(page.facts.map(({ image: _, ...f }) => f))}` : '',
+    page.title ? `Titre : ${page.title}` : '',
+    page.description ? `Description : ${page.description}` : '',
+    page.text ? `Texte de la page :\n${page.text}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const raw = await ollamaJson(system, user, schema, { temperature: 0.2 });
+  const list = (raw as { places?: unknown[] })?.places;
+  return (Array.isArray(list) ? list : [])
+    .slice(0, 10)
+    .map((p) => modelPlace.parse(p ?? {}))
+    .filter((p) => p.name);
+}
+
+// ---------------------------------------------------------------------------
+// Positions (Photon, OpenStreetMap) and duplicates
+
+const PHOTON = 'https://photon.komoot.io';
+const FOOD_TAGS = ['amenity:restaurant', 'amenity:fast_food', 'amenity:cafe', 'amenity:bar', 'amenity:pub', 'amenity:ice_cream', 'shop:bakery', 'shop:pastry', 'shop:deli', 'shop:cheese', 'shop:wine', 'shop:chocolate'];
+
+type PhotonFeature = { geometry: { coordinates: [number, number] }; properties: Record<string, string | undefined> };
+
+async function photon(path: string): Promise<PhotonFeature[]> {
+  try {
+    const res = await fetch(`${PHOTON}${path}`, { headers: { 'User-Agent': 'bouffe-center/1.0 (self-hosted)' }, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) return [];
+    return ((await res.json()) as { features?: PhotonFeature[] }).features ?? [];
+  } catch {
+    return [];
+  }
+}
+
+const featureAddress = (p: Record<string, string | undefined>) => ({
+  address: [p.housenumber, p.street].filter(Boolean).join(' '),
+  city: p.city ?? p.town ?? p.village ?? '',
+});
+
+async function geocode(c: Candidate): Promise<void> {
+  const where = [c.address, c.city].filter(Boolean).join(' ');
+  const tries = [
+    { q: `${c.name} ${where}`.trim(), food: true },
+    ...(c.address ? [{ q: where, food: false }] : []),
+  ];
+  for (const t of tries) {
+    const tags = t.food ? FOOD_TAGS.map((x) => `&osm_tag=${x}`).join('') : '';
+    const [hit] = await photon(`/api/?q=${encodeURIComponent(t.q)}&lang=fr&limit=1${tags}`);
+    if (!hit) continue;
+    // Without a street or a city to anchor it, a name alone matches places anywhere: only trust a food place in the right city.
+    const found = featureAddress(hit.properties);
+    if (c.city && found.city && normalize(found.city) !== normalize(c.city) && !normalize(found.city).includes(normalize(c.city))) continue;
+    [c.lng, c.lat] = hit.geometry.coordinates;
+    c.location_source = 'geocode';
+    if (!c.address) c.address = found.address;
+    if (!c.city) c.city = found.city;
+    return;
+  }
+}
+
+async function reverse(c: Candidate): Promise<void> {
+  const [hit] = await photon(`/reverse?lat=${c.lat}&lon=${c.lng}&lang=fr&limit=1`);
+  if (!hit) return;
+  const found = featureAddress(hit.properties);
+  if (!c.address) c.address = found.address;
+  if (!c.city) c.city = found.city;
+}
+
+const STOP = new Set(['le', 'la', 'les', 'l', 'de', 'du', 'des', 'd', 'chez', 'au', 'aux', 'et', 'the', 'restaurant', 'bar', 'cafe', 'bistrot', 'brasserie', 'paris']);
+const words = (s: string) => new Set(normalize(s).split(/[^a-z0-9]+/).filter((w) => w && !STOP.has(w)));
+
+export function similarNames(a: string, b: string) {
+  const wa = words(a);
+  const wb = words(b);
+  if (!wa.size || !wb.size) return normalize(a) === normalize(b);
+  const shared = [...wa].filter((w) => wb.has(w)).length;
+  return shared / Math.min(wa.size, wb.size) >= 0.6;
+}
+
+function findDuplicate(c: Candidate): Candidate['duplicate'] {
+  const rows =
+    c.lat !== null && c.lng !== null
+      ? q.all<{ id: number; slug: string; name: string }>(
+          'SELECT id, slug, name FROM places WHERE lat BETWEEN ? AND ? AND lng BETWEEN ? AND ?',
+          [c.lat - 0.0015, c.lat + 0.0015, c.lng - 0.0022, c.lng + 0.0022],
+        )
+      : q.all<{ id: number; slug: string; name: string }>('SELECT id, slug, name FROM places WHERE lower(city) = lower(?)', [c.city]);
+  const byName = rows.find((r) => similarNames(r.name, c.name));
+  if (byName) return byName;
+  const site = c.website.replace(/^https?:\/\/(www\.)?/i, '').replace(/\/+$/, '').toLowerCase();
+  if (site.length > 4) {
+    const bySite = q.get<{ id: number; slug: string; name: string }>(
+      "SELECT id, slug, name FROM places WHERE lower(rtrim(replace(replace(replace(website, 'https://', ''), 'http://', ''), 'www.', ''), '/')) = ?",
+      [site],
+    );
+    if (bySite) return bySite;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+
+const hostLabel = (u: URL) => u.hostname.replace(/^www\./, '');
+
+function website(value: string | undefined, page: Page): string {
+  if (!value) return '';
+  try {
+    const u = new URL(value, page.url);
+    // A social post is not the place's website.
+    if (/instagram|tiktok|facebook|google\.|goo\.gl/.test(u.hostname)) return '';
+    return u.protocol.startsWith('http') ? u.href.slice(0, 300) : '';
+  } catch {
+    return '';
+  }
+}
+
+function merge(page: Page, fact: Facts | undefined, model: ModelPlace | undefined, vocab: ReturnType<typeof vocabulary>): Candidate {
+  const wanted = model?.category ? normalize(model.category) : '';
+  const category = wanted ? vocab.categories.find((cat) => normalize(cat.name) === wanted) : undefined;
+  const tags = cleanTags([...(model?.tags ?? []).map((t) => t.replace(/^#/, ''))]).slice(0, 6);
+  const image = fact?.image ? new URL(fact.image, page.url).href : page.image;
+  return {
+    name: (fact?.name || model?.name || '').slice(0, 120),
+    address: fact?.address || model?.address || '',
+    city: fact?.city || model?.city || '',
+    lat: fact?.lat ?? null,
+    lng: fact?.lng ?? null,
+    location_source: fact?.location_source ?? null,
+    category_id: category?.id ?? null,
+    tags,
+    price_level: fact?.price_level ?? (model?.price_level || null),
+    phone: fact?.phone || model?.phone || '',
+    website: website(fact?.website || model?.website, page),
+    instagram: (fact?.instagram || model?.instagram || '').replace(/^@/, '').slice(0, 100),
+    hours: fact?.hours || model?.hours || '',
+    description: model?.description ?? '',
+    image_url: image && /^https?:/.test(image) ? image : null,
+    image_credit: image ? page.siteName || hostLabel(page.url) : null,
+    source_url: page.url.href,
+    duplicate: null,
+  };
+}
+
+export async function analyzeLink(url: string, note: string): Promise<Analysis> {
+  const warnings: string[] = [];
+  let page: Page;
+  try {
+    page = await readPage(url);
+  } catch (e) {
+    if (e instanceof FetchBlocked) fail(422, e.message);
+    throw e;
+  }
+
+  const vocab = vocabulary();
+  let models: ModelPlace[] = [];
+  if (ollamaConfigured()) {
+    models = await askModel(page, note, vocab);
+  } else if (!page.facts.some((f) => f.name)) {
+    fail(422, 'Sans Ollama, seuls les liens Google Maps et les pages avec des données structurées sont lisibles : configurez Ollama dans Paramètres');
+  } else {
+    warnings.push('Ollama n’est pas configuré : catégorie, tags et description restent à compléter');
+  }
+
+  // Pair each structured fact with the model's place of the same name, then add the model's extra places.
+  const used = new Set<ModelPlace>();
+  const candidates: Candidate[] = [];
+  const named = page.facts.filter((f) => f.name);
+  const anonymous = page.facts.find((f) => !f.name && f.lat !== undefined);
+  for (const fact of named) {
+    const match = models.find((m) => !used.has(m) && similarNames(m.name, fact.name!)) ?? (named.length === 1 && models.length === 1 ? models[0] : undefined);
+    if (match) used.add(match);
+    candidates.push(merge(page, fact, match, vocab));
+  }
+  // A Google Maps link is exactly one place: the model only fills its details.
+  const rest = page.kind === 'google' ? [] : models.filter((m) => !used.has(m));
+  for (const m of rest) {
+    // A page-level position only belongs to the page's single place.
+    candidates.push(merge(page, !named.length && rest.length === 1 ? anonymous : undefined, m, vocab));
+  }
+  if (!candidates.length && anonymous) candidates.push(merge(page, anonymous, undefined, vocab));
+  if (!candidates.length) {
+    fail(
+      422,
+      page.kind === 'instagram'
+        ? 'Instagram n’a rien laissé lire de ce post : ajoutez le nom du lieu dans votre message'
+        : 'Aucune adresse trouvée sur cette page',
+    );
+  }
+  // Several places from one post: the cover photo belongs to none of them in particular.
+  if (candidates.length > 1) for (const c of candidates) if (c.image_url === page.image) c.image_url = c.image_credit = null;
+
+  for (const c of candidates) {
+    if (!c.name) c.name = page.title.slice(0, 120) || 'Sans nom';
+    if (c.lat === null) await geocode(c);
+    else if (!c.address || !c.city) await reverse(c);
+    if (c.lat === null) warnings.push(`Position introuvable pour « ${c.name} » : elle sera créée en brouillon`);
+    c.duplicate = findDuplicate(c);
+  }
+  return { url: page.url.href, kind: page.kind, candidates, warnings };
+}
+
+/** Downloads a candidate's photo with the same guards as the page itself. */
+export async function fetchImage(url: string): Promise<Buffer> {
+  const res = await safeGet(url, { maxBytes: 12 * 1024 * 1024, accept: 'image/avif,image/webp,image/*;q=0.9', timeout: 15_000 });
+  if (res.status !== 200 || !/^image\//i.test(res.contentType)) throw new FetchBlocked('Photo indisponible');
+  return res.body;
+}

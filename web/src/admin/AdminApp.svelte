@@ -100,7 +100,9 @@
       <button class="btn small" onclick={logout}>Déconnexion</button>
     </nav>
 
-    {#if parts[0] === 'adresses' && parts[1]}
+    {#if parts[0] === 'adresses' && parts[1] === 'import'}
+      {#await import('./PlaceImport.svelte') then { default: PlaceImport }}<PlaceImport ollama={settings.ollama_enabled} />{/await}
+    {:else if parts[0] === 'adresses' && parts[1]}
       {#await import('./PlaceEdit.svelte') then { default: PlaceEdit }}
         {#key parts[1]}<PlaceEdit id={Number(parts[1])} {user} />{/key}
       {/await}
