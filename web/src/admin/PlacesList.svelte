@@ -39,7 +39,7 @@
 <div class="toolbar">
   <h1 style="margin:0">Adresses</h1>
   <span class="spacer"></span>
-  <a class="btn" href="#/adresses/import">Importer des liens</a>
+  <a class="btn" href="#/adresses/import">Importer</a>
   <button class="btn primary" onclick={create} disabled={creating}>+ Nouvelle adresse</button>
 </div>
 <div class="toolbar">

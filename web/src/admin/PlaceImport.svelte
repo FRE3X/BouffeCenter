@@ -29,7 +29,7 @@
   };
   type Analysis = { url: string; kind: string; candidates: Candidate[]; warnings: string[] };
   type Row = Candidate & { key: number; selected: boolean; tried: boolean; photo: boolean; open: boolean; sameAs: string | null };
-  type Link = { url: string; state: 'waiting' | 'working' | 'done' | 'error'; found?: number; error?: string };
+  type Link = { url?: string; text?: string; state: 'waiting' | 'working' | 'done' | 'error'; found?: number; error?: string };
   type Message =
     | { role: 'user'; text: string }
     | { role: 'bot'; links: Link[]; note: string; warnings: string[] }
@@ -66,8 +66,16 @@
     messages.push({ role: 'user', text });
     draft = '';
     if (!urls.length) {
-      messages.push({ role: 'bot', text: 'Je n’ai trouvé aucun lien dans ce message. Collez un ou plusieurs liens (Google Maps, site, Instagram, TikTok), un par ligne ou séparés par des espaces.' });
-      return scrollDown();
+      // No link: each line is a place typed by hand (a name, an address, or both).
+      const lines = text.split('\n').map((l) => l.trim()).filter((l) => l.length >= 3);
+      if (!lines.length) {
+        messages.push({ role: 'bot', text: 'Tapez au moins un nom ou une adresse, ou collez un lien.' });
+        return scrollDown();
+      }
+      if (lines.length > 20) messages.push({ role: 'bot', text: `Ça fait ${lines.length} lignes : j’analyse les 20 premières, renvoyez les autres ensuite.` });
+      messages.push({ role: 'bot', links: lines.slice(0, 20).map((line) => ({ text: line.slice(0, 500), state: 'waiting' })), note: '', warnings: [] });
+      scrollDown();
+      return run();
     }
     if (urls.length > 20) {
       messages.push({ role: 'bot', text: `Ça fait ${urls.length} liens : j’analyse les 20 premiers, renvoyez les autres ensuite.` });
@@ -107,7 +115,7 @@
         link.state = 'working';
         for (let attempt = 0; ; attempt++) {
           try {
-            const res = await api.post<Analysis>('/places/import/analyze', { url: link.url, note: msg.note });
+            const res = await api.post<Analysis>('/places/import/analyze', link.url ? { url: link.url, note: msg.note } : { text: link.text });
             addCandidates(res.candidates);
             link.state = 'done';
             link.found = res.candidates.length;
@@ -186,18 +194,19 @@
 
 <div class="toolbar">
   <a class="btn small" href="#/adresses">{@html icon('arrow-left', 16)} Adresses</a>
-  <h1 style="margin:0">Importer par liens</h1>
+  <h1 style="margin:0">Importer des adresses</h1>
 </div>
 
 <div class="chat card">
   <div class="thread" bind:this={thread} aria-live="polite">
     <div class="msg bot">
       <p>
-        Collez un ou plusieurs liens : Google Maps, site d’un restaurant, post Instagram ou TikTok. Je lis chaque page{ollama ? ', Ollama en tire les infos' : ''} et je
-        vous propose les adresses à valider. Ajoutez quelques mots si besoin (« tous à Lyon », le nom du lieu d’un post Instagram) : ils servent d’indice pour les liens du message.
+        Collez un ou plusieurs liens (Google Maps, site d’un restaurant, post Instagram ou TikTok), ou tapez simplement un nom et une adresse,
+        une adresse par ligne. Je lis chaque entrée{ollama ? ', Ollama en tire les infos' : ''} et je vous propose les adresses à valider. À côté de liens,
+        quelques mots servent d’indice (« tous à Lyon », le nom du lieu d’un post Instagram).
       </p>
       {#if !ollama}
-        <p class="muted small">Ollama n’est pas configuré : seuls les liens Google Maps et les pages avec des données structurées seront lus. Un admin peut le brancher dans Paramètres.</p>
+        <p class="muted small">Ollama n’est pas configuré : seuls les liens Google Maps et les pages avec des données structurées seront lus, et une adresse tapée sera cherchée telle quelle sur la carte. Un admin peut le brancher dans Paramètres.</p>
       {/if}
     </div>
     {#each messages as m}
@@ -210,7 +219,7 @@
               <li class={l.state}>
                 <span class="dot" aria-hidden="true">{#if l.state === 'done'}{@html icon('check', 14)}{:else if l.state === 'error'}{@html icon('x', 14)}{/if}</span>
                 <span class="grow">
-                  <span class="host">{host(l.url)}</span>
+                  <span class="host">{l.url ? host(l.url) : l.text}</span>
                   <small>
                     {#if l.state === 'waiting'}En attente{:else if l.state === 'working'}Lecture{ollama ? ' et analyse' : ''}…{:else if l.state === 'done'}{l.found} adresse{(l.found ?? 0) > 1 ? 's' : ''} trouvée{(l.found ?? 0) > 1 ? 's' : ''}{:else}{l.error}{/if}
                   </small>
@@ -242,8 +251,8 @@
     <textarea
       bind:value={draft}
       rows="2"
-      placeholder="https://maps.app.goo.gl/…&#10;https://www.instagram.com/p/…"
-      aria-label="Liens à importer"
+      placeholder="https://maps.app.goo.gl/…&#10;Filet du pêcheur, rue de la République, Saint-François"
+      aria-label="Liens ou adresses à importer"
       onkeydown={(e) => e.key === 'Enter' && !e.shiftKey && !e.isComposing && (e.preventDefault(), send())}
     ></textarea>
     <button class="btn primary" disabled={!draft.trim()} aria-label="Envoyer">{@html icon('arrow-up', 18)}</button>
@@ -261,7 +270,8 @@
           <div class="grow">
             <input class="name" bind:value={r.name} aria-label="Nom" />
             <small class="muted">
-              {[r.address, r.city].filter(Boolean).join(', ') || 'Adresse inconnue'} · <a href={r.source_url} target="_blank" rel="noopener noreferrer">{host(r.source_url)}</a>
+              {[r.address, r.city].filter(Boolean).join(', ') || 'Adresse inconnue'}{#if r.source_url}
+                · <a href={r.source_url} target="_blank" rel="noopener noreferrer">{host(r.source_url)}</a>{/if}
             </small>
           </div>
         </div>

@@ -36,7 +36,7 @@ export type Candidate = {
   duplicate: { id: number; slug: string; name: string } | null;
 };
 
-export type LinkKind = 'google' | 'instagram' | 'tiktok' | 'web';
+export type LinkKind = 'google' | 'instagram' | 'tiktok' | 'web' | 'text';
 export type Analysis = { url: string; kind: LinkKind; candidates: Candidate[]; warnings: string[] };
 
 type Facts = {
@@ -378,7 +378,7 @@ async function askModel(page: Page, note: string, vocab: ReturnType<typeof vocab
     required: ['places'],
   };
   const system = [
-    'Tu extrais des adresses (restaurants, bistrots, bars, cafés, boulangeries, pâtisseries, caves, épiceries fines…) du contenu d\'une page web ou d\'un post.',
+    'Tu extrais des adresses (restaurants, bistrots, bars, cafés, boulangeries, pâtisseries, caves, épiceries fines…) du contenu d\'une page web, d\'un post, ou d\'une saisie libre où un membre a tapé un nom et/ou une adresse dans le désordre.',
     'Réponds uniquement avec un objet JSON conforme au schéma, en français.',
     'N\'invente jamais : chaîne vide (ou 0) quand l\'information n\'est pas dans le contenu.',
     'places : un élément par lieu précis mentionné. En général un seul ; plusieurs pour un article ou un post « top 5 ». Liste vide si aucun lieu précis.',
@@ -392,7 +392,7 @@ async function askModel(page: Page, note: string, vocab: ReturnType<typeof vocab
   ]
     .filter(Boolean)
     .join('\n');
-  const user = [
+  const user = page.kind === 'text' ? `Saisie du membre : ${page.text}` : [
     `Lien : ${page.url.href}`,
     `Source : ${page.siteName || page.url.hostname}`,
     note ? `Note du membre : ${note}` : '',
@@ -444,7 +444,9 @@ async function geocode(c: Candidate): Promise<void> {
     const tags = t.food ? FOOD_TAGS.map((x) => `&osm_tag=${x}`).join('') : '';
     const [hit] = await photon(`/api/?q=${encodeURIComponent(t.q)}&lang=fr&limit=1${tags}`);
     if (!hit) continue;
-    // Without a street or a city to anchor it, a name alone matches places anywhere: only trust a food place in the right city.
+    // A food search returns the closest place to eat, not necessarily this one: its name must match.
+    if (t.food && !(hit.properties.name && similarNames(hit.properties.name, c.name))) continue;
+    // Without a street or a city to anchor it, a name alone matches places anywhere: only trust a hit in the right city.
     const found = featureAddress(hit.properties);
     if (c.city && found.city && normalize(found.city) !== normalize(c.city) && !normalize(found.city).includes(normalize(c.city))) continue;
     [c.lng, c.lat] = hit.geometry.coordinates;
@@ -586,6 +588,11 @@ export async function analyzeLink(url: string, note: string): Promise<Analysis> 
   // Several places from one post: the cover photo belongs to none of them in particular.
   if (candidates.length > 1) for (const c of candidates) if (c.image_url === page.image) c.image_url = c.image_credit = null;
 
+  return finish(page, candidates, warnings);
+}
+
+/** Positions, missing address parts and duplicates, shared by links and typed text. */
+async function finish(page: Page, candidates: Candidate[], warnings: string[]): Promise<Analysis> {
   for (const c of candidates) {
     if (!c.name) c.name = page.title.slice(0, 120) || 'Sans nom';
     if (c.lat === null) await geocode(c);
@@ -593,7 +600,42 @@ export async function analyzeLink(url: string, note: string): Promise<Analysis> 
     if (c.lat === null) warnings.push(`Position introuvable pour « ${c.name} » : elle sera créée en brouillon`);
     c.duplicate = findDuplicate(c);
   }
-  return { url: page.url.href, kind: page.kind, candidates, warnings };
+  return { url: page.kind === 'text' ? '' : page.url.href, kind: page.kind, candidates, warnings };
+}
+
+/**
+ * A name and/or an address typed by a member ("Filet du pêcheur, rue de la République, Saint-François").
+ * Ollama tells the name from the address; without it, Photon looks the whole text up.
+ */
+export async function analyzeText(text: string): Promise<Analysis> {
+  const page: Page = { kind: 'text', url: new URL('about:blank'), title: '', description: '', siteName: '', image: null, text, facts: [] };
+  const vocab = vocabulary();
+  const warnings: string[] = [];
+  let candidates: Candidate[];
+  if (ollamaConfigured()) {
+    candidates = (await askModel(page, '', vocab)).map((m) => merge(page, undefined, m, vocab));
+  } else {
+    warnings.push('Ollama n’est pas configuré : vérifiez le nom, puis choisissez la catégorie et les tags');
+    candidates = [await fromPhoton(text, page, vocab)];
+  }
+  if (!candidates.length) fail(422, 'Je n’ai reconnu aucune adresse dans ce texte');
+  for (const c of candidates) c.source_url = '';
+  return finish(page, candidates, warnings);
+}
+
+async function fromPhoton(text: string, page: Page, vocab: ReturnType<typeof vocabulary>): Promise<Candidate> {
+  const c = merge(page, undefined, undefined, vocab);
+  c.name = text.slice(0, 120);
+  const tags = FOOD_TAGS.map((x) => `&osm_tag=${x}`).join('');
+  const [food] = await photon(`/api/?q=${encodeURIComponent(text)}&lang=fr&limit=1${tags}`);
+  const [any] = food ? [food] : await photon(`/api/?q=${encodeURIComponent(text)}&lang=fr&limit=1`);
+  if (any) {
+    if (food?.properties.name) c.name = food.properties.name.slice(0, 120);
+    [c.lng, c.lat] = any.geometry.coordinates;
+    c.location_source = 'geocode';
+    Object.assign(c, featureAddress(any.properties));
+  }
+  return c;
 }
 
 /** Downloads a candidate's photo with the same guards as the page itself. */

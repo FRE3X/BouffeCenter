@@ -6,7 +6,7 @@ import { type AuthEnv, assertCanEdit, requireUser } from '../lib/auth.ts';
 import { listImages, now, uniqueSlug } from '../lib/content.ts';
 import { fail, idOrSlug, parseId } from '../lib/http.ts';
 import { imageUrls, processImage, removeImageFiles } from '../lib/images.ts';
-import { analyzeLink, fetchImage } from '../lib/placeimport.ts';
+import { analyzeLink, analyzeText, fetchImage } from '../lib/placeimport.ts';
 import { assertSectionVisible, isLocked, isPrivate } from '../lib/settings.ts';
 import { cleanTags, iconName, normalize, parseJsonArray, searchClause } from '../lib/text.ts';
 
@@ -255,12 +255,25 @@ export const places = new Hono<AuthEnv>()
     return c.json(serialize(getRow(insertPlace(c.req.valid('json'), user.id))), 201);
   })
 
-  /** Reads one pasted link and returns place candidates to review; nothing is saved. */
-  .post('/import/analyze', validate('json', z.object({ url: z.string().trim().url('Lien invalide').max(2000), note: z.string().trim().max(1000).default('') })), async (c) => {
-    requireUser(c);
-    const { url, note } = c.req.valid('json');
-    return c.json(await analyzeLink(url, note));
-  })
+  /** Reads one pasted link, or a typed name / address, and returns place candidates to review; nothing is saved. */
+  .post(
+    '/import/analyze',
+    validate(
+      'json',
+      z
+        .object({
+          url: z.string().trim().url('Lien invalide').max(2000).optional(),
+          text: z.string().trim().min(3, 'Tapez au moins un nom ou une adresse').max(500).optional(),
+          note: z.string().trim().max(1000).default(''),
+        })
+        .refine((b) => Boolean(b.url) !== Boolean(b.text), 'Envoyez soit un lien (url), soit un nom ou une adresse (text)'),
+    ),
+    async (c) => {
+      requireUser(c);
+      const { url, text, note } = c.req.valid('json');
+      return c.json(url ? await analyzeLink(url, note) : await analyzeText(text!));
+    },
+  )
 
   /**
    * Creates reviewed candidates in one go. A place without a position is kept as a draft.
