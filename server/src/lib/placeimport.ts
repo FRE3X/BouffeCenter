@@ -395,6 +395,7 @@ async function askModel(page: Page, note: string, vocab: ReturnType<typeof vocab
     'Réponds uniquement avec un objet JSON conforme au schéma, en français.',
     'N\'invente jamais : chaîne vide (ou 0) quand l\'information n\'est pas dans le contenu.',
     'places : un élément par lieu précis mentionné. En général un seul ; plusieurs pour un article ou un post « top 5 ». Liste vide si aucun lieu précis.',
+    'Une saisie libre peut être une phrase (« tu peux ajouter la fleur de sel à Colombes ? ») : name est alors le lieu (« La Fleur de sel »), city la ville (« Colombes »). Une ville, un quartier ou une rue n\'est jamais un name.',
     'name : le nom du lieu seul, sans ville ni slogan. address : numéro et rue. city : la ville seule (« Paris », sans arrondissement).',
     vocab.categories.length ? `category : la plus proche parmi : ${vocab.categories.map((c) => c.name).join(', ')} (chaîne vide si aucune ne convient).` : '',
     `tags : 0 à 5 mots-clés courts en minuscules sans « # » (cuisine, spécialité, ambiance)${vocab.tags.length ? `, de préférence parmi : ${vocab.tags.join(', ')}` : ''}.`,
@@ -433,12 +434,17 @@ const FOOD_TAGS = ['amenity:restaurant', 'amenity:fast_food', 'amenity:cafe', 'a
 type PhotonFeature = { geometry: { coordinates: [number, number] }; properties: Record<string, string | undefined> };
 
 async function photon(path: string): Promise<PhotonFeature[]> {
+  return (await photonOrNull(path)) ?? [];
+}
+
+/** null when Photon did not answer (slow, down), as opposed to answering with nothing. */
+async function photonOrNull(path: string): Promise<PhotonFeature[] | null> {
   try {
-    const res = await fetch(`${PHOTON}${path}`, { headers: { 'User-Agent': 'bouffe-center/1.0 (self-hosted)' }, signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return [];
+    const res = await fetch(`${PHOTON}${path}`, { headers: { 'User-Agent': 'bouffe-center/1.0 (self-hosted)' }, signal: AbortSignal.timeout(12_000) });
+    if (!res.ok) return null;
     return ((await res.json()) as { features?: PhotonFeature[] }).features ?? [];
   } catch {
-    return [];
+    return null;
   }
 }
 
@@ -448,21 +454,68 @@ function bias(): string {
   return view ? `&lat=${view.lat}&lon=${view.lng}&zoom=${Math.min(14, Math.max(10, Math.round(view.zoom)))}` : '';
 }
 
-function search(text: string, opts: { food: boolean; limit: number }): Promise<PhotonFeature[]> {
+function search(text: string, opts: { food: boolean; limit: number; bbox?: number[] }): Promise<PhotonFeature[]> {
   const tags = opts.food ? FOOD_TAGS.map((x) => `&osm_tag=${x}`).join('') : '';
-  return photon(`/api/?q=${encodeURIComponent(text)}&lang=fr&limit=${opts.limit}${tags}${bias()}`);
+  const box = opts.bbox ? `&bbox=${opts.bbox.join(',')}` : '';
+  return photon(`/api/?q=${encodeURIComponent(text)}&lang=fr&limit=${opts.limit}${tags}${box}${bias()}`);
+}
+
+const towns = new Map<string, { at: number; town: Town | null }>();
+
+/** The town itself, spelled as OpenStreetMap does ("Collombes" → Colombes), with its bounding box. Cached a day. */
+async function findCity(city: string): Promise<Town | null> {
+  const key = normalize(city);
+  const known = towns.get(key);
+  if (known && Date.now() - known.at < 86_400_000) return known.town;
+  const hits = await photonOrNull(`/api/?q=${encodeURIComponent(city)}&lang=fr&limit=3&osm_tag=place${bias()}`);
+  const hit = hits?.find((h) => ['city', 'town', 'village', 'suburb'].includes(h.properties.osm_value ?? '') && h.properties.name && townName(h.properties.name, city));
+  const extent = (hit?.properties as { extent?: number[] } | undefined)?.extent;
+  // Photon's extent is [west, north, east, south]; bbox wants west, south, east, north.
+  const town = hit && extent?.length === 4 ? { name: hit.properties.name!, bbox: [extent[0], extent[3], extent[2], extent[1]] } : null;
+  if (hits) towns.set(key, { at: Date.now(), town });
+  if (towns.size > 2000) towns.delete(towns.keys().next().value!);
+  return town;
+}
+
+/** "Collombes" is Colombes and "Saint-Ouen" Saint-Ouen-sur-Seine, but "Ouen" is not Rouen, nor "Saint-Denis Colombes" Colombes. */
+function townName(official: string, typed: string) {
+  const [x, y] = [official, typed].map((t) => normalize(t).replace(/[^a-z0-9]+/g, ' ').trim());
+  if (x === y || (y.length >= 5 && x.startsWith(`${y} `))) return true;
+  return distance(x, y) <= (y.length >= 7 ? 2 : y.length >= 5 ? 1 : 0);
 }
 
 const featureAddress = (p: Record<string, string | undefined>) => ({
-  address: [p.housenumber, p.street].filter(Boolean).join(' '),
+  // A street hit is named after the street itself.
+  address: p.type === 'street' && p.name ? p.name : [p.housenumber, p.street].filter(Boolean).join(' '),
   city: p.city ?? p.town ?? p.village ?? '',
 });
+
+/** Edit distance, for a city typed with a slip ("Collombes" for Colombes). */
+function distance(a: string, b: string) {
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j++) row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = row;
+  }
+  return prev[b.length];
+}
+
+export function sameCity(a: string, b: string) {
+  const [x, y] = [normalize(a), normalize(b)];
+  return x === y || x.includes(y) || y.includes(x) || distance(x, y) <= (Math.min(x.length, y.length) > 6 ? 2 : 1);
+}
 
 /** Without a street or a city to anchor it, a name alone matches places anywhere: only trust a hit in the right city. */
 function inCity(hit: PhotonFeature, city: string) {
   const found = featureAddress(hit.properties).city;
-  return !city || !found || normalize(found) === normalize(city) || normalize(found).includes(normalize(city));
+  return !city || !found || sameCity(found, city);
 }
+
+/** A shop, restaurant or venue, not a town, hamlet, district or road that happens to share the name. */
+const AREA_TYPES = new Set(['city', 'locality', 'district', 'county', 'state', 'country', 'street', 'other']);
+const AREA_KEYS = new Set(['place', 'boundary', 'highway', 'landuse', 'natural', 'waterway', 'railway']);
+const isVenue = (hit: PhotonFeature) => !AREA_TYPES.has(hit.properties.type ?? '') && !AREA_KEYS.has(hit.properties.osm_key ?? '');
 
 function place(c: Candidate, hit: PhotonFeature) {
   const found = featureAddress(hit.properties);
@@ -472,28 +525,71 @@ function place(c: Candidate, hit: PhotonFeature) {
   if (!c.city) c.city = found.city;
 }
 
+type Town = { name: string; bbox: number[]; words?: number };
+
+/** The town a free text ends with ("…, Collombes", "rue Saint-Denis Colombes", "près de Bellecour Lyon"). */
+async function townIn(text: string): Promise<Town | null> {
+  const tail = normalize(text).split(/[^a-z0-9]+/).filter((w) => w && !/^\d/.test(w));
+  // "rue Saint-Denis" is a street, not the town of Saint-Denis.
+  const STREET = /^(rue|avenue|av|bd|boulevard|place|quai|cours|chemin|allee|impasse|route|passage|square|villa)$/;
+  const sizes = [3, 2, 1].filter((n) => tail.length >= n && !STREET.test(tail[tail.length - n - 1] ?? '') && !STREET.test(tail[tail.length - n]));
+  const found = await Promise.all(sizes.map((n) => findCity(tail.slice(-n).join(' '))));
+  // The longest match: "Saint-Ouen" rather than "Ouen".
+  const i = found.findIndex(Boolean);
+  return i < 0 ? null : { ...found[i]!, words: sizes[i] };
+}
+
+const inBox = (hit: PhotonFeature, box: number[]) => {
+  const [lng, lat] = hit.geometry.coordinates;
+  return lng >= box[0] && lat >= box[1] && lng <= box[2] && lat <= box[3];
+};
+
+const named = (h: PhotonFeature, name: string) => isVenue(h) && Boolean(h.properties.name) && similarNames(h.properties.name!, name);
+
+/** A place to eat with this name inside the town, wherever Photon ranks it nationally. */
+async function inTown(name: string, town: Town): Promise<PhotonFeature | undefined> {
+  const [food, any] = await Promise.all([true, false].map((food) => search(name, { food, limit: 5, bbox: town.bbox })));
+  return [...food, ...any].find((h) => named(h, name));
+}
+
 async function geocode(c: Candidate): Promise<void> {
+  // A typed "La Fleur de sel, Collombes" has its town in the name until the member fixes it.
   const where = [c.address, c.city].filter(Boolean).join(' ');
-  const tries = [
-    { q: `${c.name} ${where}`.trim(), food: true },
-    ...(c.address ? [{ q: where, food: false }] : []),
-  ];
-  for (const t of tries) {
-    const hits = await search(t.q, { food: t.food, limit: 5 });
-    // A food search returns places to eat nearby, not necessarily this one: its name must match.
-    const hit = hits.find((h) => (!t.food || (h.properties.name && similarNames(h.properties.name, c.name))) && inCity(h, c.city));
-    if (hit) return place(c, hit);
+  // The town and a nationwide search at once: Photon can take seconds per request.
+  const [town, nationwide] = await Promise.all([
+    c.city ? findCity(c.city) : townIn(c.name),
+    search(`${c.name} ${where}`.trim(), { food: true, limit: 5 }),
+  ]);
+  if (town?.words) {
+    // "La Fleur de sel, Collombes" → "La Fleur de sel", in Colombes.
+    const tokens = [...c.name.matchAll(/[\p{L}\p{N}]+/gu)].filter((t) => !/^\d/.test(t[0]));
+    const rest = c.name.slice(0, tokens[tokens.length - town.words]?.index ?? 0).replace(/[\s,;:–-]+$/u, '').replace(/\s+(à|a|in|sur)$/iu, '');
+    if (rest.length >= 2) c.name = rest;
   }
+  const here = (h: PhotonFeature) => (town ? inBox(h, town.bbox) : inCity(h, c.city));
+  // A food search returns places to eat nearby, not necessarily this one: its name must match.
+  let hit = nationwide.find((h) => named(h, c.name) && here(h));
+  if (!hit && town) {
+    c.city = town.name;
+    hit = await inTown(c.name, town);
+  }
+  if (!hit && c.address) hit = (await search([c.address, c.city].join(' '), { food: false, limit: 5, bbox: town?.bbox })).find(here);
+  if (hit) place(c, hit);
 }
 
 /** Places whose name looks like the candidate's (a typo, a missing word), for the member to pick from. */
 async function suggest(c: Candidate, text = [c.name, c.city].filter(Boolean).join(' ')): Promise<Alternative[]> {
-  const [food, any] = await Promise.all([search(text, { food: true, limit: 8 }), search(text, { food: false, limit: 8 })]);
+  const town = c.city ? await findCity(c.city) : await townIn(text);
+  // Places to eat only: "Enzo fleurs" is no answer to "La Fleur de sel".
+  const [inside, nationwide] = await Promise.all([
+    town ? search(c.name, { food: true, limit: 8, bbox: town.bbox }) : Promise.resolve([]),
+    search(text, { food: true, limit: 8 }),
+  ]);
   const seen = new Set<string>();
   const out: Alternative[] = [];
-  for (const hit of [...food, ...any]) {
+  for (const hit of [...inside, ...nationwide]) {
     const name = hit.properties.name;
-    if (!name || !closeNames(name, c.name) || !inCity(hit, c.city)) continue;
+    if (!name || !FOOD_TAGS.includes(`${hit.properties.osm_key}:${hit.properties.osm_value}`) || !closeNames(name, c.name) || !(town ? inBox(hit, town.bbox) : inCity(hit, c.city))) continue;
     const [lng, lat] = hit.geometry.coordinates;
     const id = `${normalize(name)}|${lat.toFixed(3)}|${lng.toFixed(3)}`;
     if (seen.has(id)) continue;
@@ -506,28 +602,36 @@ async function suggest(c: Candidate, text = [c.name, c.city].filter(Boolean).joi
 }
 
 /**
- * The member's answer to "where is it?" ("Lyon 3e", "rue Mercière", "près de Bellecour"):
- * first the place by name around there, then the street itself when the answer is an address.
+ * The member's answer to "where is it?" ("Lyon 3e", "rue Mercière Lyon", "Colombes"):
+ * the place by name in the town the answer names, else around the answer; then the street itself
+ * when the answer is an address. A town alone never places it.
  */
 export async function locate(name: string, hint: string, city = '') {
   const c = blank(name);
   c.city = city;
-  const text = `${name} ${hint}`;
-  for (const food of [true, false]) {
-    const hit = (await search(text, { food, limit: 5 })).find((h) => h.properties.name && similarNames(h.properties.name, name));
-    if (hit) {
-      place(c, hit);
-      break;
-    }
+  const text = `${name} ${hint} ${city}`.trim();
+  const [town, food, any, streets] = await Promise.all([
+    // The town the answer names, else the one already known for this place ("rue Saint-Denis" in Colombes).
+    townIn(hint).then((t) => t ?? (city ? findCity(city) : null)),
+    search(text, { food: true, limit: 5 }),
+    search(text, { food: false, limit: 5 }),
+    search(hint, { food: false, limit: 5 }),
+  ]);
+  // No town recognised: the words of the answer must still name the hit's town.
+  const here = (h: PhotonFeature) => (town ? inBox(h, town.bbox) : fits(h, text));
+  // A street or a house number places it well enough; a whole city or district does not.
+  const isAddress = (h: PhotonFeature) => isAddressOf(h, hint);
+  let hit = [...food, ...any].find((h) => named(h, name) && here(h));
+  if (!hit && town) {
+    const [byName, inside] = await Promise.all([inTown(name, town), search(hint, { food: false, limit: 5, bbox: town.bbox })]);
+    hit = byName ?? inside.find(isAddress);
   }
-  if (c.lat === null) {
-    // A street or a house number places it well enough; a whole city or district does not.
-    const [hit] = await search(hint, { food: false, limit: 1 });
-    if (hit && ['house', 'street'].includes(hit.properties.type ?? '')) {
-      Object.assign(c, featureAddress(hit.properties));
-      place(c, hit);
-    }
+  hit ??= streets.find((h) => isAddress(h) && here(h));
+  if (hit) {
+    if (!isVenue(hit)) Object.assign(c, addressOf(hit, hint));
+    place(c, hit);
   }
+  if (town && !c.city) c.city = town.name;
   if (c.lat === null) c.alternatives = await suggest(c, text);
   c.duplicate = c.lat === null ? null : findDuplicate(c);
   const { lat, lng, address, city: foundCity, location_source, duplicate, alternatives } = c;
@@ -723,29 +827,61 @@ export async function analyzeText(text: string): Promise<Analysis> {
   const warnings: string[] = [];
   let candidates: Candidate[];
   if (ollamaConfigured()) {
-    candidates = (await askModel(page, '', vocab)).map((m) => merge(page, undefined, m, vocab));
+    candidates = (await askModel(page, '', vocab))
+      // A town is not a place to eat: the model mistook "à Colombes" for the name.
+      .filter((m) => !m.city || distance(normalize(m.name), normalize(m.city)) > 2)
+      .map((m) => merge(page, undefined, m, vocab));
   } else {
     warnings.push('Ollama n’est pas configuré : vérifiez le nom, puis choisissez la catégorie et les tags');
     candidates = [await fromPhoton(text, page, vocab)];
   }
-  if (!candidates.length) fail(422, 'Je n’ai reconnu aucune adresse dans ce texte');
+  if (!candidates.length) fail(422, 'Je n’ai pas reconnu le nom du lieu : tapez-le, suivi de la ville (« La Fleur de sel, Colombes »)');
   for (const c of candidates) c.source_url = '';
   return finish(page, candidates, warnings);
 }
 
+/**
+ * Whether a hit is what the member typed: its name (or its street) is in the text, and the words
+ * left over, if any, name its town. "La Fleur de sel, Colombes" is not the Fleur de sel of Dourdan.
+ */
+/** The hit's address, with the house number the member typed when Photon only knows the street ("12 rue Saint-Denis"). */
+function addressOf(hit: PhotonFeature, text: string) {
+  const found = featureAddress(hit.properties);
+  const number = hit.properties.type === 'street' ? text.match(/(?:^|[\s,])(\d{1,4}\s?(?:bis|ter)?)[\s,]+(?=\p{L})/iu)?.[1] : undefined;
+  return { ...found, address: number && found.address ? `${number} ${found.address}` : found.address };
+}
+
+/** An address the text names: the street itself, or a house on it — never a station or a shop that happens to bear the town's name. */
+function isAddressOf(hit: PhotonFeature, text: string) {
+  const p = hit.properties;
+  const street = p.type === 'street' ? p.name : p.type === 'house' ? p.street : undefined;
+  return Boolean(street) && fits(hit, text, words(street!));
+}
+
+function fits(hit: PhotonFeature, text: string, label = words(hit.properties.name || hit.properties.street || '')) {
+  const typed = words(text);
+  if (!label.size || [...label].filter((w) => typed.has(w)).length / label.size < 0.6) return false;
+  const rest = [...typed].filter((w) => !label.has(w) && !/^\d+[a-z]?$/.test(w) && !VAGUE.has(w));
+  if (!rest.length) return true;
+  const town = normalize(featureAddress(hit.properties).city).split(/[^a-z0-9]+/).filter((w) => w.length >= 4 && !VAGUE.has(w));
+  return rest.some((w) => w.length >= 4 && town.some((t) => distance(w, t) <= (t.length > 6 ? 2 : 1)));
+}
+const VAGUE = new Set(['saint', 'sainte', 'sur', 'sous', 'pres', 'cote', 'rue', 'avenue', 'place', 'boulevard', 'quartier', 'centre', 'ville', 'est', 'cest']);
+
 async function fromPhoton(text: string, page: Page, vocab: ReturnType<typeof vocabulary>): Promise<Candidate> {
   const c = merge(page, undefined, undefined, vocab);
   c.name = text.slice(0, 120);
-  // Only a place whose name is in the text, or the street the text names: anything else is a guess, and the member is asked instead.
-  const food = (await search(text, { food: true, limit: 5 })).find((h) => h.properties.name && similarNames(h.properties.name, text));
-  const [street] = food ? [] : await search(text, { food: false, limit: 1 });
-  const hit = food ?? (street && ['house', 'street'].includes(street.properties.type ?? '') ? street : undefined);
-  if (hit) {
-    if (food?.properties.name) c.name = food.properties.name.slice(0, 120);
-    [c.lng, c.lat] = hit.geometry.coordinates;
-    c.location_source = 'geocode';
-    Object.assign(c, featureAddress(hit.properties));
+  // The place by its name (in the town the text ends with), and the street the text may name, at once.
+  // Anything else is a guess: the member is asked instead.
+  const [, streets] = await Promise.all([geocode(c), search(text, { food: false, limit: 5 })]);
+  const street = c.lat === null ? streets.find((h) => isAddressOf(h, text)) : undefined;
+  if (street) {
+    Object.assign(c, addressOf(street, text));
+    place(c, street);
   }
+  // "Chez Gladines, 30 rue des Cinq-Diamants, Paris" → "Chez Gladines".
+  const [head, ...rest] = c.name.split(/\s*[,;\n]\s*/);
+  if (rest.length && head.length >= 2 && !/^(\d|(rue|avenue|av|bd|boulevard|place|quai|cours|chemin|allée|impasse|route)\b)/iu.test(head)) c.name = head;
   return c;
 }
 

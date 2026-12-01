@@ -133,7 +133,7 @@
     m.state = 'searching';
     m.missed = '';
     try {
-      const res = await api.post<Located>('/places/import/locate', { name: r.name, hint, city: '' });
+      const res = await api.post<Located>('/places/import/locate', { name: r.name, hint, city: r.city });
       if (res.lat !== null) return settle(m, r, res);
       r.alternatives = res.alternatives;
       m.missed = hint;
