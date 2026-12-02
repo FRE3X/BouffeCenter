@@ -61,13 +61,20 @@ export const images = new Hono<AuthEnv>()
     return c.json(serializeImage(getImage(processed.id)), 201);
   })
 
-  .patch('/:id', validate('json', z.object({ alt: z.string().max(300) })), (c) => {
+  /** `credit` names the photo's author when it is not the uploader (a freely licensed photo, say); null credits the uploader again. */
+  .patch(
+    '/:id',
+    validate('json', z.object({ alt: z.string().max(300).optional(), credit: z.string().trim().max(120).nullable().optional() })),
+    (c) => {
     const user = requireUser(c);
     const image = getImage(c.req.param('id'));
     if (user.role !== 'admin' && image.user_id !== user.id) fail(403, 'Vous n’êtes pas l’auteur de cette photo');
-    q.run('UPDATE images SET alt = ? WHERE id = ?', [c.req.valid('json').alt, image.id]);
+    const { alt, credit } = c.req.valid('json');
+    if (alt !== undefined) q.run('UPDATE images SET alt = ? WHERE id = ?', [alt, image.id]);
+    if (credit !== undefined) q.run('UPDATE images SET credit = ? WHERE id = ?', [credit || null, image.id]);
     return c.json(serializeImage(getImage(image.id)));
-  })
+    },
+  )
 
   /** Body: ordered list of image ids belonging to the same owner. */
   .post('/reorder', validate('json', z.object({ ids: z.array(z.string()).max(200) })), (c) => {

@@ -76,6 +76,7 @@ const api = new Hono<AuthEnv>()
         'GET /api/api-keys?all=true (membre ; all = toutes les clés, admin)',
         'POST /api/api-keys { name, expires_in_days: 1-3650 | null } (membre ; la clé n\'est renvoyée qu\'une fois)',
         'DELETE /api/api-keys/:id (propriétaire ou admin)',
+        'POST /api/images (membre, multipart : file, kind, owner_id) ; PATCH /api/images/:id { alt?, credit? } (auteur ou admin : credit nomme l\'auteur d\'une photo sous licence libre) ; DELETE /api/images/:id ; POST /api/images/reorder { ids }',
         'GET /api/backup (admin) : sauvegarde .tar.gz (base SQLite + photos)',
         'POST /api/backup (admin, session) : restaure une sauvegarde .tar.gz envoyée en corps brut, remplace tout le contenu',
       ],

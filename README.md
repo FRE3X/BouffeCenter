@@ -128,7 +128,7 @@ The website is just one client of the REST API under `/api`; a mobile app and an
 | POST | `/api/products/:id/import-image` `{ url }` | member: imports an Open Food Facts photo |
 | GET | `/api/products/wine-lookup?q=`, `/api/products/wine-lookup/:id` | member: GrapeMinds search and sheet (when a key is set) |
 | POST | `/api/images` (multipart: `file`, `kind`, `owner_id`) | member |
-| PATCH / DELETE | `/api/images/:id`, POST `/api/images/reorder` | member |
+| PATCH / DELETE | `/api/images/:id` (PATCH `{ alt?, credit? }`: `credit` names the author of a freely licensed photo), POST `/api/images/reorder` | member (PATCH / DELETE: the uploader or an admin) |
 | GET | `/api/categories`, `/api/tags?kind=place\|recipe\|product\|wine` | public (tags¹) |
 | POST / PATCH / DELETE | `/api/categories[/:id]` `{ name, icon, color, sort, published, applies_to: all\|places\|recipes }` | admin |
 | GET | `/api/planning?week=YYYY-MM-DD` | public¹ |
