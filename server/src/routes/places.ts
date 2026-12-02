@@ -6,7 +6,7 @@ import { type AuthEnv, assertCanEdit, requireUser } from '../lib/auth.ts';
 import { listImages, now, uniqueSlug } from '../lib/content.ts';
 import { fail, idOrSlug, parseId } from '../lib/http.ts';
 import { imageUrls, processImage, removeImageFiles } from '../lib/images.ts';
-import { analyzeLink, analyzeText, fetchImage, locate } from '../lib/placeimport.ts';
+import { analyzeLink, analyzePlace, analyzeText, fetchImage, locate } from '../lib/placeimport.ts';
 import { assertSectionVisible, isLocked, isPrivate } from '../lib/settings.ts';
 import { cleanTags, iconName, normalize, parseJsonArray, searchClause } from '../lib/text.ts';
 
@@ -191,6 +191,10 @@ function insertPlace(body: z.infer<typeof placeInput>, authorId: number): number
 const batchItem = placeInput.extend({
   image_url: z.string().url().max(2000).nullish(),
   image_credit: z.string().trim().max(120).nullish(),
+  /** More photos (an export from another app), credited like image_url. */
+  image_urls: z.array(z.string().url().max(2000)).max(6).optional(),
+  /** The member's own review, created with the place. */
+  review: z.object({ rating: z.number().min(1).max(10).multipleOf(0.5), comment: z.string().max(5000).default('') }).optional(),
 });
 
 export const places = new Hono<AuthEnv>()
@@ -264,13 +268,15 @@ export const places = new Hono<AuthEnv>()
         .object({
           url: z.string().trim().url('Lien invalide').max(2000).optional(),
           text: z.string().trim().min(3, 'Tapez au moins un nom ou une adresse').max(500).optional(),
+          place: z.object({ name: z.string().trim().min(1, 'Nom manquant').max(120), address: z.string().trim().max(300).default('') }).optional(),
           note: z.string().trim().max(1000).default(''),
         })
-        .refine((b) => Boolean(b.url) !== Boolean(b.text), 'Envoyez soit un lien (url), soit un nom ou une adresse (text)'),
+        .refine((b) => [b.url, b.text, b.place].filter(Boolean).length === 1, 'Envoyez soit un lien (url), soit un nom ou une adresse (text), soit un lieu (place)'),
     ),
     async (c) => {
       requireUser(c);
-      const { url, text, note } = c.req.valid('json');
+      const { url, text, place, note } = c.req.valid('json');
+      if (place) return c.json(await analyzePlace(place.name, place.address));
       return c.json(url ? await analyzeLink(url, note) : await analyzeText(text!));
     },
   )
@@ -301,23 +307,28 @@ export const places = new Hono<AuthEnv>()
     const user = requireUser(c);
     const items = c.req.valid('json').places;
     const ids = tx(() =>
-      items.map(({ image_url: _, image_credit: __, ...item }) => {
+      items.map(({ image_url: _, image_credit: __, image_urls: ___, review, ...item }) => {
         const located = item.lat !== undefined && item.lng !== undefined && (item.lat !== 0 || item.lng !== 0);
-        return insertPlace({ ...item, published: Boolean(item.published) && located }, user.id);
+        // Reviewing a place means someone has been there.
+        const id = insertPlace({ ...item, tried: item.tried || Boolean(review), published: Boolean(item.published) && located }, user.id);
+        if (review) q.run('INSERT INTO reviews (place_id, user_id, rating, comment) VALUES (?, ?, ?, ?)', [id, user.id, review.rating, review.comment]);
+        return id;
       }),
     );
     const created = [];
     for (const [i, item] of items.entries()) {
+      // null: no photo asked; false: at least one could not be imported.
       let photo: boolean | null = null;
-      if (item.image_url) {
+      const urls = [...new Set([item.image_url, ...(item.image_urls ?? [])].filter((u): u is string => Boolean(u)))];
+      for (const [position, url] of urls.entries()) {
         try {
-          const processed = await processImage(await fetchImage(item.image_url));
+          const processed = await processImage(await fetchImage(url));
           q.run(
             `INSERT INTO images (id, kind, owner_id, user_id, width, height, alt, position, in_gallery, credit)
-             VALUES (?, 'place', ?, ?, ?, ?, ?, 0, 1, ?)`,
-            [processed.id, ids[i], user.id, processed.width, processed.height, item.name, item.image_credit ?? null],
+             VALUES (?, 'place', ?, ?, ?, ?, ?, ?, 1, ?)`,
+            [processed.id, ids[i], user.id, processed.width, processed.height, item.name, position, item.image_credit ?? null],
           );
-          photo = true;
+          photo ??= true;
         } catch {
           photo = false;
         }

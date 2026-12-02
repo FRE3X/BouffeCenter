@@ -4,6 +4,7 @@
   import { icon } from '../lib/icons';
   import { ApiError, api, notify } from './client.svelte';
   import TagInput from './TagInput.svelte';
+  import { ICON_WORDS, type MapstrPlace, readMapstr } from './mapstr';
 
   let { ollama = false }: { ollama?: boolean } = $props();
 
@@ -32,11 +33,22 @@
   type Located = Pick<Candidate, 'lat' | 'lng' | 'address' | 'city' | 'location_source' | 'duplicate' | 'alternatives'>;
   type Ask = { role: 'bot'; ask: number; name: string; city: string; state: 'open' | 'searching' | 'located' | 'draft'; reply: string; missed: string };
   type Analysis = { url: string; kind: string; candidates: Candidate[]; warnings: string[] };
-  type Row = Candidate & { key: number; selected: boolean; tried: boolean; photo: boolean; open: boolean; sameAs: string | null };
-  type Link = { url?: string; text?: string; state: 'waiting' | 'working' | 'done' | 'error'; found?: number; error?: string };
+  type Row = Candidate & {
+    key: number;
+    selected: boolean;
+    tried: boolean;
+    photo: boolean;
+    open: boolean;
+    sameAs: string | null;
+    /** Further photos and the member's own review, from an export (Mapstr). */
+    more_photos: string[];
+    review: { rating: number; comment: string } | null;
+    withReview: boolean;
+  };
+  type Link = { url?: string; text?: string; place?: MapstrPlace; state: 'waiting' | 'working' | 'done' | 'error'; found?: number; error?: string };
   type Message =
     | { role: 'user'; text: string }
-    | { role: 'bot'; links: Link[]; note: string; warnings: string[] }
+    | { role: 'bot'; links: Link[]; note: string; warnings: string[]; file?: string }
     | { role: 'bot'; text: string; created?: { id: number; name: string; published: boolean }[] }
     | Ask;
 
@@ -47,6 +59,7 @@
   let busy = $state(false);
   let creating = $state(false);
   let thread: HTMLDivElement;
+  let fileInput: HTMLInputElement;
   let nextKey = 0;
 
   const selected = $derived(rows.filter((r) => r.selected));
@@ -92,6 +105,37 @@
     run();
   }
 
+  async function importFile(file: File | undefined) {
+    if (!file) return;
+    fileInput.value = '';
+    let places: MapstrPlace[];
+    try {
+      places = readMapstr(await file.text());
+    } catch (e) {
+      messages.push({ role: 'user', text: file.name }, { role: 'bot', text: (e as Error).message });
+      return scrollDown();
+    }
+    messages.push({ role: 'user', text: `${file.name} · ${places.length} adresse${places.length > 1 ? 's' : ''}` });
+    if (!places.length) {
+      messages.push({ role: 'bot', text: 'Ce fichier ne contient aucune adresse.' });
+      return scrollDown();
+    }
+    if (places.length > 300) messages.push({ role: 'bot', text: `Ça fait ${places.length} adresses : je lis les 300 premières, renvoyez le reste ensuite.` });
+    messages.push({ role: 'bot', file: file.name, links: places.slice(0, 300).map((place) => ({ text: place.name, place, state: 'waiting' })), note: '', warnings: [] });
+    scrollDown();
+    run();
+  }
+
+  /** A category named after one of the place's tags ("Brasserie"), else after its Mapstr icon ("restaurant"). */
+  function categoryFor(p: MapstrPlace): number | null {
+    const byName = new Map(placeCategories.map((c) => [normalize(c.name), c.id]));
+    for (const word of [...p.tags, ...(ICON_WORDS[p.icon] ?? [])]) {
+      const id = byName.get(normalize(word));
+      if (id) return id;
+    }
+    return null;
+  }
+
   const normalize = (s: string) => s.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 
   function distanceM(a: { lat: number | null; lng: number | null }, b: { lat: number | null; lng: number | null }) {
@@ -101,13 +145,35 @@
     return 12_742_000 * Math.asin(Math.sqrt(h));
   }
 
-  function addCandidates(list: Candidate[]) {
-    for (const c of list) {
+  function addCandidates(list: Candidate[], from?: MapstrPlace) {
+    for (const found of list) {
+      // An export knows the member's own tags, category, review and photos better than any guess.
+      const c: Candidate = from
+        ? {
+            ...found,
+            tags: [...new Set([...from.tags, ...found.tags])].slice(0, 10),
+            category_id: categoryFor(from) ?? found.category_id,
+            image_url: from.photos[0] ?? found.image_url,
+            image_credit: from.photos.length ? null : found.image_credit,
+          }
+        : found;
       // The same place pasted twice (a Google Maps link and its Instagram post, say).
       const twin = rows.find((r) => normalize(r.name) === normalize(c.name) && (distanceM(r, c) < 250 || r.lat === null || c.lat === null));
       const key = nextKey++;
+      const review = from?.rating ? { rating: from.rating, comment: from.comment } : null;
       // Without a position, ask where it is rather than silently creating a draft.
-      rows.push({ ...c, key, selected: !c.duplicate && !twin && c.lat !== null, tried: false, photo: Boolean(c.image_url), open: false, sameAs: twin ? twin.name : null });
+      rows.push({
+        ...c,
+        key,
+        selected: !c.duplicate && !twin && c.lat !== null,
+        tried: from ? from.tried || Boolean(review) : false,
+        photo: Boolean(c.image_url),
+        open: false,
+        sameAs: twin ? twin.name : null,
+        more_photos: from?.photos.slice(1) ?? [],
+        review,
+        withReview: Boolean(review),
+      });
       if (c.lat === null && !twin) messages.push({ role: 'bot', ask: key, name: c.name, city: c.city, state: 'open', reply: '', missed: '' });
     }
   }
@@ -167,16 +233,25 @@
         link.state = 'working';
         for (let attempt = 0; ; attempt++) {
           try {
-            const res = await api.post<Analysis>('/places/import/analyze', link.url ? { url: link.url, note: msg.note } : { text: link.text });
-            addCandidates(res.candidates);
+            const body = link.place
+              ? { place: { name: link.place.name, address: link.place.address } }
+              : link.url
+                ? { url: link.url, note: msg.note }
+                : { text: link.text };
+            const res = await api.post<Analysis>('/places/import/analyze', body);
+            addCandidates(res.candidates, link.place);
             link.state = 'done';
             link.found = res.candidates.length;
             for (const w of res.warnings) if (!msg.warnings.includes(w)) msg.warnings.push(w);
             break;
           } catch (e) {
-            // Ollama is busy with something else (a recipe draft): wait a little.
+            // Ollama is busy with something else (a recipe draft), or the place search is overloaded: wait a little.
             if (e instanceof ApiError && e.status === 429 && attempt < 20) {
               await new Promise((r) => setTimeout(r, 3000));
+              continue;
+            }
+            if (e instanceof ApiError && e.status === 503 && attempt < 5) {
+              await new Promise((r) => setTimeout(r, 10_000 * (attempt + 1)));
               continue;
             }
             link.state = 'error';
@@ -191,12 +266,19 @@
     }
   }
 
+  type Created = { id: number; slug: string; name: string; published: boolean; photo: boolean | null };
+
   async function create() {
     if (!selected.length) return;
     creating = true;
+    const res: { created: Created[] } = { created: [] };
+    // The API takes 50 places at a time; what was created stays created if a later batch fails.
+    const queue = [...selected];
     try {
-      const res = await api.post<{ created: { id: number; slug: string; name: string; published: boolean; photo: boolean | null }[] }>('/places/batch', {
-        places: selected.map((r) => ({
+      while (queue.length) {
+        const batch = queue.splice(0, 50);
+        const part = await api.post<{ created: Created[] }>('/places/batch', {
+          places: batch.map((r) => ({
           name: r.name.trim() || 'Sans nom',
           address: r.address,
           city: r.city,
@@ -213,10 +295,14 @@
           published: true,
           image_url: r.photo ? r.image_url : null,
           image_credit: r.photo ? r.image_credit : null,
+          ...(r.photo && r.more_photos.length ? { image_urls: r.more_photos } : {}),
+          ...(r.review && r.withReview ? { review: r.review } : {}),
         })),
-      });
-      const done = new Set(selected.map((r) => r.key));
-      rows = rows.filter((r) => !done.has(r.key));
+        });
+        res.created.push(...part.created);
+        const done = new Set(batch.map((r) => r.key));
+        rows = rows.filter((r) => !done.has(r.key));
+      }
       const drafted = res.created.filter((c) => !c.published).length;
       const lostPhotos = res.created.filter((c) => c.photo === false).length;
       messages.push({
@@ -232,6 +318,7 @@
       notify('Adresses créées');
       scrollDown();
     } catch (e) {
+      if (res.created.length) messages.push({ role: 'bot', text: `${res.created.length} adresses créées avant l’erreur, les autres sont toujours à valider.`, created: res.created });
       notify((e as Error).message, 'error');
     } finally {
       creating = false;
@@ -266,6 +353,10 @@
         une adresse par ligne. Je lis chaque entrée{ollama ? ', Ollama en tire les infos' : ''} et je vous propose les adresses à valider. À côté de liens,
         quelques mots servent d’indice (« tous à Lyon », le nom du lieu d’un post Instagram).
       </p>
+      <p>
+        Vous venez de Mapstr ? Exportez vos adresses en CSV et
+        <button type="button" class="link" onclick={() => fileInput.click()}>importez le fichier</button> : notes, avis, tags, « À essayer » et photos suivent.
+      </p>
       {#if !ollama}
         <p class="muted small">Ollama n’est pas configuré : seuls les liens Google Maps et les pages avec des données structurées seront lus, et une adresse tapée sera cherchée telle quelle sur la carte. Un admin peut le brancher dans Paramètres.</p>
       {/if}
@@ -273,6 +364,35 @@
     {#each messages as m}
       {#if m.role === 'user'}
         <div class="msg user">{m.text}</div>
+      {:else if 'links' in m && m.file}
+        {@const done = m.links.filter((l) => l.state === 'done' || l.state === 'error').length}
+        {@const failed = m.links.filter((l) => l.state === 'error')}
+        {@const current = m.links.find((l) => l.state === 'working')}
+        <div class="msg bot file">
+          <p>
+            <strong>{m.file}</strong> :
+            {done < m.links.length ? `${done} / ${m.links.length} adresses lues` : `${m.links.length} adresses lues`}{failed.length ? `, ${failed.length} en erreur` : ''}.
+          </p>
+          <div class="bar" role="progressbar" aria-label={`Lecture de ${m.file}`} aria-valuemin="0" aria-valuemax={m.links.length} aria-valuenow={done}>
+            <span style:width={`${(done / m.links.length) * 100}%`}></span>
+          </div>
+          {#if current}<p class="muted small">Recherche de {current.text}…</p>{/if}
+          {#if failed.length}
+            <ul class="failed small">
+              {#each failed as l}<li><strong>{l.text}</strong> : {l.error}</li>{/each}
+            </ul>
+            {#if !current}
+              <button
+                type="button"
+                class="btn small retry"
+                onclick={() => {
+                  for (const l of failed) (l.state = 'waiting'), (l.error = undefined);
+                  run();
+                }}>Réessayer {failed.length > 1 ? `les ${failed.length}` : 'celle-ci'}</button
+              >
+            {/if}
+          {/if}
+        </div>
       {:else if 'links' in m}
         <div class="msg bot">
           <ul class="links">
@@ -360,6 +480,8 @@
       aria-label="Liens ou adresses à importer"
       onkeydown={(e) => e.key === 'Enter' && !e.shiftKey && !e.isComposing && (e.preventDefault(), send())}
     ></textarea>
+    <input bind:this={fileInput} type="file" accept=".csv,text/csv" hidden onchange={(e) => importFile(e.currentTarget.files?.[0])} />
+    <button type="button" class="btn" onclick={() => fileInput.click()} aria-label="Importer un export Mapstr (CSV)" title="Importer un export Mapstr (CSV)">{@html icon('file-up', 18)}</button>
     <button class="btn primary" disabled={!draft.trim()} aria-label="Envoyer">{@html icon('arrow-up', 18)}</button>
   </form>
 </div>
@@ -413,7 +535,13 @@
 
         <div class="toggles">
           <label class="switch"><input type="checkbox" bind:checked={r.tried} /> Déjà testé</label>
-          {#if r.image_url}<label class="switch"><input type="checkbox" bind:checked={r.photo} /> Photo ({r.image_credit})</label>{/if}
+          {#if r.review}<label class="switch"><input type="checkbox" bind:checked={r.withReview} /> Mon avis ({String(r.review.rating).replace('.', ',')}/10)</label>{/if}
+          {#if r.image_url}
+            <label class="switch">
+              <input type="checkbox" bind:checked={r.photo} />
+              {r.more_photos.length ? `${r.more_photos.length + 1} photos` : 'Photo'}{r.image_credit ? ` (${r.image_credit})` : ''}
+            </label>
+          {/if}
           <button type="button" class="btn small" onclick={() => (r.open = !r.open)} aria-expanded={r.open}>{r.open ? 'Moins' : 'Détails'}</button>
         </div>
 
@@ -438,6 +566,9 @@
               <label class="field"><span>Instagram</span><input bind:value={r.instagram} placeholder="compte" /></label>
             </div>
             <label class="field"><span>Horaires</span><textarea bind:value={r.hours} rows="2"></textarea></label>
+            {#if r.review}
+              <label class="field"><span>Mon avis ({String(r.review.rating).replace('.', ',')}/10)</span><textarea bind:value={r.review.comment} rows="2" disabled={!r.withReview}></textarea></label>
+            {/if}
           </div>
         {/if}
       </article>
@@ -637,6 +768,32 @@
   }
   .link.small {
     font-size: 0.85rem;
+    color: var(--muted);
+  }
+  .file {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: min(360px, 100%);
+  }
+  .bar {
+    height: 6px;
+    border-radius: 3px;
+    background: var(--line);
+    overflow: hidden;
+  }
+  .bar span {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .retry {
+    align-self: flex-start;
+  }
+  .failed {
+    margin: 0;
+    padding-left: 18px;
     color: var(--muted);
   }
   .created {

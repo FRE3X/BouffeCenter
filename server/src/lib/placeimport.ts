@@ -437,8 +437,23 @@ async function photon(path: string): Promise<PhotonFeature[]> {
   return (await photonOrNull(path)) ?? [];
 }
 
+// Photon is a free public service that blocks greedy clients: two requests at a time, at most.
+let inFlight = 0;
+const waiting: (() => void)[] = [];
+
 /** null when Photon did not answer (slow, down), as opposed to answering with nothing. */
 async function photonOrNull(path: string): Promise<PhotonFeature[] | null> {
+  if (inFlight >= 2) await new Promise<void>((go) => waiting.push(go));
+  inFlight++;
+  try {
+    return await photonFetch(path);
+  } finally {
+    inFlight--;
+    waiting.shift()?.();
+  }
+}
+
+async function photonFetch(path: string): Promise<PhotonFeature[] | null> {
   try {
     const res = await fetch(`${PHOTON}${path}`, { headers: { 'User-Agent': 'bouffe-center/1.0 (self-hosted)' }, signal: AbortSignal.timeout(12_000) });
     if (!res.ok) return null;
@@ -454,10 +469,14 @@ function bias(): string {
   return view ? `&lat=${view.lat}&lon=${view.lng}&zoom=${Math.min(14, Math.max(10, Math.round(view.zoom)))}` : '';
 }
 
-function search(text: string, opts: { food: boolean; limit: number; bbox?: number[] }): Promise<PhotonFeature[]> {
+function searchPath(text: string, opts: { food: boolean; limit: number; bbox?: number[]; lang?: string }) {
   const tags = opts.food ? FOOD_TAGS.map((x) => `&osm_tag=${x}`).join('') : '';
   const box = opts.bbox ? `&bbox=${opts.bbox.join(',')}` : '';
-  return photon(`/api/?q=${encodeURIComponent(text)}&lang=fr&limit=${opts.limit}${tags}${box}${bias()}`);
+  return `/api/?q=${encodeURIComponent(text)}&lang=${opts.lang ?? 'fr'}&limit=${opts.limit}${tags}${box}${bias()}`;
+}
+
+function search(text: string, opts: { food: boolean; limit: number; bbox?: number[] }): Promise<PhotonFeature[]> {
+  return photon(searchPath(text, opts));
 }
 
 const towns = new Map<string, { at: number; town: Town | null }>();
@@ -467,7 +486,8 @@ async function findCity(city: string): Promise<Town | null> {
   const key = normalize(city);
   const known = towns.get(key);
   if (known && Date.now() - known.at < 86_400_000) return known.town;
-  const hits = await photonOrNull(`/api/?q=${encodeURIComponent(city)}&lang=fr&limit=3&osm_tag=place${bias()}`);
+  // Native names: "London" and "Barcelona", as an address from abroad spells them.
+  const hits = await photonOrNull(`/api/?q=${encodeURIComponent(city)}&lang=default&limit=3&osm_tag=place${bias()}`);
   const hit = hits?.find((h) => ['city', 'town', 'village', 'suburb'].includes(h.properties.osm_value ?? '') && h.properties.name && townName(h.properties.name, city));
   const extent = (hit?.properties as { extent?: number[] } | undefined)?.extent;
   // Photon's extent is [west, north, east, south]; bbox wants west, south, east, north.
@@ -573,7 +593,7 @@ async function geocode(c: Candidate): Promise<void> {
     c.city = town.name;
     hit = await inTown(c.name, town);
   }
-  if (!hit && c.address) hit = (await search([c.address, c.city].join(' '), { food: false, limit: 5, bbox: town?.bbox })).find(here);
+  if (!hit && c.address) hit = (await search([c.address, c.city].join(' '), { food: false, limit: 5, bbox: town?.bbox })).find((h) => here(h) && isAddressOf(h, c.address));
   if (hit) place(c, hit);
 }
 
@@ -883,6 +903,79 @@ async function fromPhoton(text: string, page: Page, vocab: ReturnType<typeof voc
   const [head, ...rest] = c.name.split(/\s*[,;\n]\s*/);
   if (rest.length && head.length >= 2 && !/^(\d|(rue|avenue|av|bd|boulevard|place|quai|cours|chemin|allée|impasse|route)\b)/iu.test(head)) c.name = head;
   return c;
+}
+
+const COUNTRIES = /^(france|england|scotland|wales|united kingdom|royaume[- ]uni|uk|espagne|spain|españa|italie|italy|italia|belgique|belgium|suisse|switzerland|portugal|allemagne|germany|deutschland|etats[- ]unis|united states|usa)$/i;
+const POSTCODE = /\b(\d{4,5}|[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2})\b/;
+
+/**
+ * Splits a full postal address as apps export it ("153 Quai de Valmy, 75010 Paris, France",
+ * "Yalding House, 152 Great Portland St, London, W1W 6AJ, England") into the street and the town.
+ */
+export function splitAddress(full: string): { address: string; city: string } {
+  let parts = full.split(',').map((p) => p.trim()).filter((p) => p && !COUNTRIES.test(normalize(p)));
+  // No commas: "43 Rue Richer 75009 Paris France", "49 rue D'Enghien Paris Île-de-France 75010".
+  if (parts.length === 1 && POSTCODE.test(parts[0])) {
+    const words = parts[0].replace(/\s+(france|england|uk|espagne|spain)$/i, '').replace(/\s*île-de-france\b/i, '').split(/\s+/);
+    const at = words.findIndex((w, k) => k > 1 && POSTCODE.test(w));
+    parts = at === words.length - 1
+      ? [words.slice(0, -2).join(' '), `${words.at(-1)} ${words.at(-2)}`] // the town just before the postcode
+      : [words.slice(0, at).join(' '), words.slice(at).join(' ')];
+  }
+  const town = (s: string) => s.replace(POSTCODE, '').replace(/[- ]\d{1,2}\s*(e|er|eme|ème)\b([- ]arrondissement)?/i, '').replace(/île-de-france/i, '').trim();
+  const i = parts.findIndex((p, k) => k > 0 && POSTCODE.test(p));
+  let city = '';
+  let street = parts;
+  if (i > 0) {
+    city = town(parts[i]);
+    street = parts.slice(0, i);
+    // "London, W1W 6AJ": the postcode stands alone after the town.
+    if (!city && i > 1) [city, street] = [town(parts[i - 1]), parts.slice(0, i - 1)];
+  } else if (parts.length > 1 && !/^\d/.test(parts.at(-1)!)) {
+    city = town(parts.at(-1)!);
+    street = parts.slice(0, -1);
+  }
+  // A town repeated before the street ("Paris-2E-Arrondissement, 111 Rue Réaumur").
+  street = street.filter((p) => !city || normalize(town(p)) !== normalize(city));
+  return { address: street.join(', ').slice(0, 300), city: city.slice(0, 120) };
+}
+
+/**
+ * A place exported from another app (a Mapstr CSV): its name and full address are known, so no
+ * model is needed and one or two Photon requests do (an import of a hundred places must not get
+ * the server blocked): the place by its name at that address, else the address itself, else the
+ * member is asked, with the look-alikes found on the way. Nothing is saved.
+ */
+export async function analyzePlace(name: string, fullAddress: string): Promise<Analysis> {
+  const c = blank(name);
+  Object.assign(c, splitAddress(fullAddress));
+  // Native names ("London"), as the export spells its towns.
+  const opts = { food: false, limit: 10, lang: 'default' };
+  const here = (h: PhotonFeature) => !c.city || inCity(h, c.city);
+  const byName = await photonOrNull(searchPath(`${name} ${c.address} ${c.city}`, opts));
+  let hit = byName?.find((h) => named(h, name) && here(h));
+  let byAddress: PhotonFeature[] | null = [];
+  if (!hit && c.address) {
+    byAddress = await photonOrNull(searchPath(`${c.address} ${c.city}`, opts));
+    hit = byAddress?.find((h) => named(h, name) && here(h)) ?? byAddress?.find((h) => isAddressOf(h, c.address) && here(h));
+  }
+  if (!hit && byName === null && byAddress === null) fail(503, 'La recherche de lieux (Photon) ne répond pas, nouvel essai dans un instant');
+  if (hit) {
+    const known = c.address;
+    place(c, hit);
+    c.address = known || c.address;
+  } else {
+    c.alternatives = [...(byName ?? []), ...(byAddress ?? [])]
+      .filter((h) => h.properties.name && isVenue(h) && closeNames(h.properties.name, name) && here(h))
+      .slice(0, 3)
+      .map((h) => {
+        const [lng, lat] = h.geometry.coordinates;
+        const alt = { name: h.properties.name!.slice(0, 120), ...featureAddress(h.properties), lat, lng, duplicate: null };
+        return { ...alt, duplicate: findDuplicate({ ...c, ...alt, website: '' }) };
+      });
+  }
+  c.duplicate = findDuplicate(c);
+  return { url: '', kind: 'text', candidates: [c], warnings: [] };
 }
 
 /** Downloads a candidate's photo with the same guards as the page itself. */

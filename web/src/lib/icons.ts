@@ -3,7 +3,7 @@ import {
   Coffee, Cookie, CookingPot, Croissant, CupSoda, Dessert, Donut, Drumstick, EggFried, Fish, Flame, Grape, Ham,
   Hamburger, IceCreamCone, Image, LayoutGrid, Leaf, List, Lock, Map as MapIcon, MapPin, Martini, Milk, Minus, Package, Pizza, Plus, Popcorn, Salad,
   Sandwich, ScanBarcode, Search, Settings, ShoppingBasket, ShoppingCart, Soup, Sprout, Store, Tag, User, Users, Utensils, Vegan,
-  Wheat, Wine, X, Ellipsis, Maximize2, Minimize2, ListOrdered, Heading2, Lightbulb, ArrowUp, ArrowDown, Trash2, Star, ArrowLeft, ArrowRight,
+  Wheat, Wine, X, Ellipsis, Maximize2, Minimize2, ListOrdered, Heading2, Lightbulb, ArrowUp, ArrowDown, Trash2, Star, ArrowLeft, ArrowRight, FileUp,
 } from 'lucide';
 
 type IconNode = [string, Record<string, string | number>][];
@@ -93,6 +93,7 @@ const UI_ICONS = {
   trash: Trash2,
   star: Star,
   'chevron-right': ChevronRight,
+  'file-up': FileUp,
 } satisfies Record<string, IconNode>;
 
 export type UiIcon = keyof typeof UI_ICONS;
